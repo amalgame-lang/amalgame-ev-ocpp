@@ -11,6 +11,14 @@
 //   })
 //   csms.Serve()                // blocks; one fiber per station (Linux)
 //
+// Failure containment (v0.2.0): handlers, hooks and tasks run guarded.
+// An exception they throw, or a fault (null object, integer division by
+// zero), is logged and counted; a station's CALL is answered with
+// InternalError; the station and the server go on. A station that
+// misbehaves (flood, huge frames, slow or half-open connections, no
+// answers) is throttled or closed without slowing the others. SIGTERM /
+// SIGINT and Shutdown() stop gracefully. See docs/robustness.md.
+//
 // Stations connect to ws[s]://host:port/<path prefix><station id>.
 // Security profiles (OCPP 2.0.1 part 2 A00 / 1.6 security whitepaper):
 //   0  no authentication (tests, closed networks)
@@ -51,6 +59,20 @@ public class Csms {
     public NextTransactionId: int
     public Accepted:          int         // counters
     public Refused:           int
+    // v0.2.0: limits and containment
+    public MaxMessageBytes:   int         // larger frames: close 1009
+    public HandshakeTimeoutMs: int        // TLS + upgrade must finish within
+    public WriteTimeoutMs:    int         // a station that does not read: close
+    public PingIntervalMs:    int         // ping a silent station (0 = never)
+    public PongTimeoutMs:     int         // ... and close it if still silent after
+    public RateLimit:         int         // messages per second per station (0 = no limit)
+    public RateBurst:         int
+    public ShutdownGraceMs:   int
+    public Stopping:          bool        // Shutdown() started: no new connections
+    public Stopped:           bool        // every station closed, accept loop asked to stop
+    public CallbackFailures:  int         // hooks / tasks / checks that threw or faulted
+    public HandlerFailures:   int         // handlers that threw or faulted (all stations)
+    public LastFailure:       string
 
     public Csms(int port) {
         this.Port = port
@@ -78,6 +100,20 @@ public class Csms {
         this.NextTransactionId = 1
         this.Accepted = 0
         this.Refused = 0
+        this.MaxMessageBytes = 262144
+        this.HandshakeTimeoutMs = 10000
+        this.WriteTimeoutMs = 10000
+        this.PingIntervalMs = 60000
+        this.PongTimeoutMs = 30000
+        this.RateLimit = 50
+        this.RateBurst = 200
+        this.ShutdownGraceMs = 10000
+        this.Stopping = false
+        this.Stopped = false
+        this.CallbackFailures = 0
+        this.HandlerFailures = 0
+        this.LastFailure = ""
+        this.MaxConnections = 10000
     }
 
     public static Csms New(int port) { return new Csms(port) }
@@ -100,6 +136,25 @@ public class Csms {
     public Csms WithLog(Closure<string, int> f)    { this.LogFn = f; this.Quiet = false; return this }
     public Csms WithOnConnect(Closure<Station, int> f)    { this.OnConnect = f; return this }
     public Csms WithOnDisconnect(Closure<Station, int> f) { this.OnDisconnect = f; return this }
+    public Csms WithMaxMessageBytes(int n)         { this.MaxMessageBytes = n; return this }
+    public Csms WithHandshakeTimeoutMs(int ms)     { this.HandshakeTimeoutMs = ms; return this }
+    public Csms WithWriteTimeoutMs(int ms)         { this.WriteTimeoutMs = ms; return this }
+    // Ping a station silent for intervalMs; close it when nothing (not
+    // even the pong) came back pongTimeoutMs later. 0 = never ping.
+    public Csms WithPing(int intervalMs, int pongTimeoutMs) {
+        this.PingIntervalMs = intervalMs
+        this.PongTimeoutMs = pongTimeoutMs
+        return this
+    }
+    // At most perSecond messages per station on average, bursts up to
+    // burst. A faster station is not read until it is back under the
+    // limit (TCP pushes back on it); 0 = no limit.
+    public Csms WithRateLimit(int perSecond, int burst) {
+        this.RateLimit = perSecond
+        this.RateBurst = burst
+        return this
+    }
+    public Csms WithShutdownGraceMs(int ms)        { this.ShutdownGraceMs = ms; return this }
 
     // Handler for an action the stations send (all versions; check
     // req.Version when payloads differ). Return the response payload,
@@ -112,9 +167,73 @@ public class Csms {
     public void Log(string msg) {
         if (this.LogFn != null) {
             let f: Closure<string, int> = this.LogFn
-            f(msg)
+            @c { amocpp_guard_call(f, 1, (void*) msg, NULL, NULL); }
         }
     }
+
+    // Count and log a hook / task / check that threw or faulted.
+    public void Failed(string what, string text) {
+        this.CallbackFailures = this.CallbackFailures + 1
+        this.LastFailure = what + ": " + text
+        this.Log("failure in " + what + ": " + text)
+    }
+
+    // Handler failures of every station, connected or gone.
+    public int TotalHandlerFailures() {
+        var n: int = this.HandlerFailures
+        let ids: List<string> = this.Stations.Keys()
+        let c: int = ids.Count()
+        for i in 0..c {
+            let st: Station = this.Stations.Get(ids.Get(i))
+            n = n + st.Rpc.HandlerFailures
+        }
+        return n
+    }
+
+    // ── tasks (v0.2.0) ────────────────────────────────
+    // Run f every intervalMs in its own fiber, guarded, until Shutdown.
+    public void Every(int intervalMs, Closure<int, int> f) {
+        let me = this
+        let loop = (x: int) => {
+            me.EveryLoop(intervalMs, f)
+            return 0
+        }
+        Async.FiberSpawn(loop, 0)
+    }
+
+    public void EveryLoop(int intervalMs, Closure<int, int> f) {
+        var next: int = Ocpp.MonoMs() + intervalMs
+        while (!this.Stopping && !Http1.IsStopping()) {
+            let left: int = next - Ocpp.MonoMs()
+            if (left > 0) {
+                Async.FiberSleep(OcppRpc.Min(left, 200))
+            } else {
+                this.RunGuarded("task", f)
+                next = next + intervalMs
+                if (next < Ocpp.MonoMs()) { next = Ocpp.MonoMs() + intervalMs }
+            }
+        }
+    }
+
+    // Run f once in its own fiber, guarded.
+    public void RunTask(Closure<int, int> f) {
+        let me = this
+        let once = (x: int) => {
+            me.RunGuarded("task", f)
+            return 0
+        }
+        Async.FiberSpawn(once, 0)
+    }
+
+    // f(0) in the current fiber; an exception or fault is logged.
+    public bool RunGuarded(string what, Closure<int, int> f) {
+        if (Ocpp.Guarded(f) != 0) {
+            this.Failed(what, Ocpp.LastFailure())
+            return false
+        }
+        return true
+    }
+
 
     // ── stations ──────────────────────────────────────
     public Station Find(string id) {
@@ -134,6 +253,9 @@ public class Csms {
         WsOptions.WithRequireProtocol(opts, this.DefaultProtocol == "")
         WsOptions.WithQuiet(opts, this.Quiet)
         if (this.MaxConnections > 0) { WsOptions.WithMaxConnections(opts, this.MaxConnections) }
+        if (this.MaxMessageBytes > 0) { WsOptions.WithMaxMessageBytes(opts, this.MaxMessageBytes) }
+        if (this.HandshakeTimeoutMs > 0) { WsOptions.WithHandshakeTimeoutMs(opts, this.HandshakeTimeoutMs) }
+        if (this.WriteTimeoutMs > 0) { WsOptions.WithWriteTimeoutMs(opts, this.WriteTimeoutMs) }
         if (this.SecurityProfile >= 2) {
             WsOptions.WithTls(opts, this.CertFile, this.KeyFile)
             WsOptions.WithTlsMinVersion(opts, 12)
@@ -142,10 +264,28 @@ public class Csms {
             WsOptions.WithClientCa(opts, this.CaFile, 2)
         }
         let acceptor = (h: AmalgameWsHandshake) => {
-            return me.Accept(h)
+            return me.AcceptGuarded(h)
         }
         WsOptions.WithAcceptor(opts, acceptor)
         return opts
+    }
+
+    // Accept() with the user checks guarded: a check that throws or
+    // faults refuses the connection with 500. While shutting down: 503.
+    public int AcceptGuarded(AmalgameWsHandshake h) {
+        if (this.Stopping) { return this.Refuse(503, "shutting down") }
+        let me = this
+        var status: int = 500
+        let check = (hs: AmalgameWsHandshake) => {
+            return me.Accept(hs)
+        }
+        var rc: int = 0
+        @c { void* out = NULL; rc = amocpp_guard_call(check, 1, (void*) h, NULL, &out); status = (i64)(intptr_t) out; }
+        if (rc != 0) {
+            this.Failed("connection check", Ocpp.LastFailure())
+            return this.Refuse(500, "connection check failed")
+        }
+        return status
     }
 
     // Decide on an upgrade request: 0 = accept, else the HTTP status.
@@ -182,25 +322,85 @@ public class Csms {
         return status
     }
 
-    // Serve until Http1.RequestShutdown(); one fiber per station.
+    // Serve until Shutdown() / SIGTERM / SIGINT; one fiber per station.
+    // Returns once every station is closed.
     public int Serve() {
-        let me = this
-        let handler = (s: AmalgameWsSession) => {
-            me.RunStation(s)
-            return 0
-        }
-        return WsSessions.ServeAsync(this.Options(), handler)
+        let r: int = this.Spawn()
+        if (r < 0) { return r }
+        Async.SchedulerRun()
+        return 0
     }
 
     // Start serving inside the current scheduler (with other fibers,
     // an HTTP API from Http1.SpawnAsync ...), then run Async.SchedulerRun().
+    // From here on SIGTERM / SIGINT start a graceful Shutdown.
     public int Spawn() {
         let me = this
         let handler = (s: AmalgameWsSession) => {
             me.RunStation(s)
             return 0
         }
-        return WsSessions.SpawnAsync(this.Options(), handler)
+        Ocpp.InstallFaultGuard()
+        let r: int = WsSessions.SpawnAsync(this.Options(), handler)
+        if (r < 0) { return r }
+        Ocpp.InstallTermHandler()
+        let watch = (x: int) => {
+            me.WatchSignals()
+            return 0
+        }
+        Async.FiberSpawn(watch, 0)
+        return 0
+    }
+
+    public void WatchSignals() {
+        while (!this.Stopping && !Http1.IsStopping()) {
+            if (Ocpp.TermRequested()) {
+                this.Log("SIGTERM / SIGINT: shutting down")
+                this.Shutdown(this.ShutdownGraceMs)
+                return
+            }
+            Async.FiberSleep(100)
+        }
+    }
+
+    // ── graceful shutdown (v0.2.0) ────────────────────
+    // Refuse new connections (503); close each station with 1001 once
+    // its work in progress is done (the CALL it is handling, the
+    // command waiting for its result); after graceMs close the rest;
+    // then stop the accept loop. Returns at once: the stations close in
+    // the background and Serve() returns when they are all gone.
+    public void Shutdown(int graceMs) {
+        if (this.Stopping) { return }
+        this.Stopping = true
+        this.Log("shutdown: closing " + String_FromInt(this.Count()) + " stations (grace " + String_FromInt(graceMs) + " ms)")
+        let ids: List<string> = this.Stations.Keys()
+        let n: int = ids.Count()
+        for i in 0..n {
+            let st: Station = this.Stations.Get(ids.Get(i))
+            st.RequestClose(1001, "server shutting down")
+        }
+        let me = this
+        let finish = (x: int) => {
+            me.FinishShutdown(graceMs)
+            return 0
+        }
+        Async.FiberSpawn(finish, 0)
+    }
+
+    public void FinishShutdown(int graceMs) {
+        let deadline: int = Ocpp.MonoMs() + graceMs
+        while (this.Count() > 0 && Ocpp.MonoMs() < deadline) {
+            Async.FiberSleep(20)
+        }
+        let ids: List<string> = this.Stations.Keys()
+        let n: int = ids.Count()
+        if (n > 0) { this.Log("shutdown: grace over, closing " + String_FromInt(n) + " stations now") }
+        for i in 0..n {
+            let st: Station = this.Stations.Get(ids.Get(i))
+            st.Close(1001, "server shutting down")
+        }
+        this.Stopped = true
+        Http1.RequestShutdown()
     }
 
     // The life of one connection (its own fiber).
@@ -227,31 +427,77 @@ public class Csms {
             this.Log(id + ": new connection replaces the previous one")
             old.Close(1000, "replaced by a new connection")
         }
+        st.RateLimit = this.RateLimit
+        st.RateBurst = this.RateBurst
         this.Stations.Set(id, st)
         this.Accepted = this.Accepted + 1
         this.Log(id + ": connected (" + st.Protocol + ", " + st.RemoteAddr + ")")
+        if (this.Stopping) { st.RequestClose(1001, "server shutting down") }
         if (this.OnConnect != null) {
             let oc: Closure<Station, int> = this.OnConnect
-            oc(st)
+            var rc: int = 0
+            @c { rc = amocpp_guard_call(oc, 1, (void*) st, NULL, NULL); }
+            if (rc != 0) { this.Failed(id + " OnConnect", Ocpp.LastFailure()) }
         }
-        var tick: int = 60000
-        if (this.IdleTimeoutMs > 0) { tick = OcppRpc.Min(tick, this.IdleTimeoutMs) }
-        while (st.IsConnected()) {
-            if (!st.ReadOne(tick)) { break }
-            if (this.IdleTimeoutMs > 0 && WsSession.MillisSinceLastReceive(s) > this.IdleTimeoutMs) {
-                this.Log(id + ": idle, closing")
-                st.Close(1000, "idle")
-                break
-            }
+        // the loop is guarded too: a fault that escapes (in this package,
+        // in a library) closes this station with 1011
+        let me2 = this
+        let loop = (x: int) => {
+            me2.StationLoop(st, s)
+            return 0
+        }
+        if (Ocpp.Guarded(loop) != 0) {
+            this.Failed(id + " connection", Ocpp.LastFailure())
+            st.Close(1011, "internal error")
         }
         st.State = "Closed"
         st.Rpc.Closed = true
+        this.HandlerFailures = this.HandlerFailures + st.Rpc.HandlerFailures
         let cur: Station = this.Find(id)
         if (cur == st) { this.Stations.Remove(id) }
         this.Log(id + ": disconnected")
         if (this.OnDisconnect != null) {
             let od: Closure<Station, int> = this.OnDisconnect
-            od(st)
+            var rc2: int = 0
+            @c { rc2 = amocpp_guard_call(od, 1, (void*) st, NULL, NULL); }
+            if (rc2 != 0) { this.Failed(id + " OnDisconnect", Ocpp.LastFailure()) }
+        }
+    }
+
+    // Read and dispatch until the connection ends; idle and ping
+    // timeouts; close on request once the work in progress is done.
+    public void StationLoop(Station st, AmalgameWsSession s) {
+        let id: string = st.Id
+        var tick: int = 60000
+        if (this.IdleTimeoutMs > 0) { tick = OcppRpc.Min(tick, this.IdleTimeoutMs) }
+        if (this.PingIntervalMs > 0) {
+            tick = OcppRpc.Min(tick, OcppRpc.Min(this.PingIntervalMs, this.PongTimeoutMs) / 2 + 1)
+        }
+        while (st.IsConnected()) {
+            if (st.CloseRequested && !st.Busy()) {
+                st.Close(st.CloseCode, st.CloseReason)
+                break
+            }
+            var t: int = tick
+            if (st.CloseRequested) { t = OcppRpc.Min(t, 50) }
+            if (!st.ReadOne(t)) { break }
+            let silent: int = WsSession.MillisSinceLastReceive(s)
+            if (this.IdleTimeoutMs > 0 && silent > this.IdleTimeoutMs) {
+                this.Log(id + ": idle, closing")
+                st.Close(1000, "idle")
+                break
+            }
+            if (this.PingIntervalMs > 0 && silent > this.PingIntervalMs) {
+                if (silent > this.PingIntervalMs + this.PongTimeoutMs) {
+                    this.Log(id + ": no answer to ping, closing")
+                    st.Close(1000, "ping timeout")
+                    break
+                }
+                if (Ocpp.MonoMs() - st.LastPingMs > this.PingIntervalMs) {
+                    st.LastPingMs = Ocpp.MonoMs()
+                    WsSession.Ping(s, "")
+                }
+            }
         }
     }
 

@@ -11,9 +11,9 @@
 
 [package]
 name              = "amalgame-ev-ocpp"
-version           = "0.1.0"
+version           = "0.2.0"
 license           = "Apache-2.0"
-description       = "v0.1.0: OCPP-J 1.6, 2.0.1 and 2.1 — CSMS server on WebSocket sessions (one fiber per station, subprotocol negotiation, security profiles 1/2/3), RPC framing with correlation, timeouts and per-version error codes, typed messages and validation generated from the OCA JSON schemas, station simulator."
+description       = "v0.2.0: robustness — a throw or a fault (null object, division by zero) in a handler, hook, task or callback is contained (InternalError, logged, counted) instead of ending the process; per-station message size, rate limit with backpressure, ping / pong and handshake / write timeouts; Every() tasks, CallAsync; graceful shutdown on SIGTERM. v0.1.0: OCPP-J 1.6, 2.0.1 and 2.1 — CSMS server on WebSocket sessions (one fiber per station, subprotocol negotiation, security profiles 1/2/3), RPC framing with correlation, timeouts and per-version error codes, typed messages and validation generated from the OCA JSON schemas, station simulator."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.9.5"
 schema-version    = 1

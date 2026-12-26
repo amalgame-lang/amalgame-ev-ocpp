@@ -141,4 +141,57 @@ public class Ocpp {
         @c { r = amocpp_utf8_len(s); }
         return r
     }
+
+    // ── failure containment (v0.2.0) ──────────────────
+    // Handlers, hooks and tasks run through a guarded call (C, see
+    // runtime/Amalgame_Ev_Ocpp.h): an exception or a fault in them is
+    // reported instead of ending the process.
+
+    // f(0), guarded: 0 = returned, 1 = threw, 2 = fault (LastFailure()).
+    public static int Guarded(Closure<int, int> f) {
+        var rc: int = 0
+        @c { rc = amocpp_guard_call(f, 1, (void*)(intptr_t) 0, NULL, NULL); }
+        return rc
+    }
+
+    // "Type: message" of the last guarded failure.
+    public static string LastFailure() {
+        var s: string = ""
+        @c { s = (code_string) amocpp_failure(); }
+        return s
+    }
+
+    // Install the SIGSEGV / SIGFPE / SIGBUS handler (once).
+    public static void InstallFaultGuard() {
+        @c { amocpp_install_fault_guard(); }
+    }
+
+    // Faults turned into exceptions so far.
+    public static int Faults() {
+        var r: int = 0
+        @c { r = amocpp_faults(); }
+        return r
+    }
+
+    // SIGTERM / SIGINT only set a flag (TermRequested) from now on.
+    public static void InstallTermHandler() {
+        @c { amocpp_install_term_handler(); }
+    }
+
+    public static bool TermRequested() {
+        var r: bool = false
+        @c { r = amocpp_term_requested() ? 1 : 0; }
+        return r
+    }
+
+    public static void TermClear() {
+        @c { amocpp_term_clear(); }
+    }
+
+    // Resident memory of this process, KiB (Linux; 0 elsewhere).
+    public static int RssKib() {
+        var r: int = 0
+        @c { r = amocpp_rss_kib(); }
+        return r
+    }
 }

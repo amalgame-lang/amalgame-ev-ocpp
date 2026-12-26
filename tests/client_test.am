@@ -59,6 +59,67 @@ public class Program {
         return OcppJson.Str(r.Payload, "data")
     }
 
+    public static OcppResult DT(StationSim sim, string messageId, string data) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "vendorId", "test")
+        OcppJson.PutStr(p, "messageId", messageId)
+        if (data != "") { OcppJson.PutStr(p, "data", data) }
+        return sim.Call("DataTransfer", p)
+    }
+
+    public static string RawDT(string id, string messageId, string data) {
+        return "[2,\"" + id + "\",\"DataTransfer\",{\"vendorId\":\"test\",\"messageId\":\"" + messageId + "\",\"data\":\"" + data + "\"}]"
+    }
+
+    // ── v0.2.0: handlers that throw or fault ──
+    public static void Containment(Tally t, string version, int port) {
+        let tag: string = "[" + version + "] "
+        let id: string = "CP-FAIL-" + version
+        let sim: StationSim = Program.Open(id, version, port)
+        if (sim == null) {
+            t.Check(false, tag + "connect")
+            return
+        }
+        sim.Boot()
+        let r1: OcppResult = Program.DT(sim, "throw", "")
+        t.Check(r1.ErrorCode == "InternalError", tag + "handler throws -> CALLERROR InternalError (" + r1.ErrorCode + ")")
+        t.Check(sim.Heartbeat().Ok, tag + "the connection still works after the exception")
+        let r2: OcppResult = Program.DT(sim, "throw-obj", "")
+        t.Check(r2.ErrorCode == "InternalError", tag + "handler throws an object -> InternalError")
+        let r3: OcppResult = Program.DT(sim, "null", "")
+        t.Check(r3.ErrorCode == "InternalError", tag + "handler uses a null object (SIGSEGV) -> InternalError (" + r3.ErrorCode + ")")
+        t.Check(sim.Heartbeat().Ok, tag + "the connection still works after the fault")
+        let r4: OcppResult = Program.DT(sim, "div", "0")
+        t.Check(r4.ErrorCode == "InternalError", tag + "handler divides by zero (SIGFPE) -> InternalError (" + r4.ErrorCode + ")")
+        t.Check(sim.Heartbeat().Ok, tag + "the connection still works after the second fault")
+
+        // two stations in their handlers at once; A parks first, wakes
+        // first and throws while B is still parked in its handler
+        let a: StationSim = Program.Open("CP-PARK-A-" + version, version, port)
+        let b: StationSim = Program.Open("CP-PARK-B-" + version, version, port)
+        if (a != null && b != null) {
+            a.SendText(Program.RawDT("pa", "park-throw", "100"))
+            b.SendText(Program.RawDT("pb", "park-ok", "400"))
+            let ra: string = a.RawReceive(3000)
+            let rb: string = b.RawReceive(3000)
+            t.Check(Program.ErrCode(ra) == "InternalError" && Program.ErrId(ra) == "pa", tag + "throw after a park reaches its own station's catch: " + ra)
+            t.Check(Program.ErrId(rb) == "pb" && String_Contains(rb, "parked-ok"), tag + "the other parked handler answers normally: " + rb)
+            t.Check(a.Heartbeat().Ok && b.Heartbeat().Ok, tag + "both connections still work")
+            a.Close()
+            b.Close()
+        } else {
+            t.Check(false, tag + "two more stations connect")
+        }
+
+        // a CallAsync callback that throws
+        t.Check(Program.Data(sim, "call-throw") == "", tag + "CallAsync with a throwing callback requested")
+        sim.Pump(500)
+        let f: string = Program.Data(sim, "failures")
+        t.Check(String_Contains(f, "station=4;") && String_Contains(f, "callback=1;") && String_Contains(f, "results=ClearCache=Accepted"),
+            tag + "failures counted, callback got its result: " + f)
+        sim.Close()
+    }
+
     // ── handshake, boot, heartbeat, session, commands for one version ──
     public static void PerVersion(Tally t, string version, int port) {
         let tag: string = "[" + version + "] "
@@ -228,6 +289,9 @@ public class Program {
         Program.Framing(t, "1.6", p1)
         Program.Framing(t, "2.0.1", p1)
         Program.Framing(t, "2.1", p1)
+        Program.Containment(t, "1.6", p1)
+        Program.Containment(t, "2.0.1", p1)
+        Program.Containment(t, "2.1", p1)
 
         // ── negotiation ──
         let pref = new StationSim("CP-PREF", "1.6")

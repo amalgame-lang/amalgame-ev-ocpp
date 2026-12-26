@@ -26,6 +26,18 @@ public class Station {
     public Attributes:    Map<string, string>
     public TimeoutMs:     int           // default for commands
     private RemoteStartSeq: int
+    // v0.2.0
+    public RateLimit:     int           // messages / s (0 = none), set by Csms
+    public RateBurst:     int
+    public RateTokens:    int           // thousandths of a message
+    public RateLastMs:    int
+    public Throttled:     int           // times the reader waited for the rate limit
+    public ThrottledMs:   int
+    public CloseRequested: bool
+    public CloseCode:     int
+    public CloseReason:   string
+    public LastPingMs:    int
+    public CallbackFailures: int        // CallAsync callbacks that threw or faulted
 
     public Station(string id, string version) {
         this.Id = id
@@ -44,6 +56,17 @@ public class Station {
         this.Attributes = new Map<string, string>()
         this.TimeoutMs = 30000
         this.RemoteStartSeq = 0
+        this.RateLimit = 0
+        this.RateBurst = 0
+        this.RateTokens = 0
+        this.RateLastMs = 0
+        this.Throttled = 0
+        this.ThrottledMs = 0
+        this.CloseRequested = false
+        this.CloseCode = 1000
+        this.CloseReason = ""
+        this.LastPingMs = 0
+        this.CallbackFailures = 0
     }
 
     // Wire the RPC layer to a server session (called by Csms).
@@ -87,10 +110,50 @@ public class Station {
             return false
         }
         this.Rpc.HandleText(text)
+        this.Pace()
         return true
     }
 
+    // After each message: wait while over the rate limit (the station
+    // is not read meanwhile, TCP pushes back on it), and let the other
+    // fibers run, so a station that sends without pause cannot hold
+    // the thread.
+    private void Pace() {
+        if (this.RateLimit <= 0) {
+            Async.FiberYield()
+            return
+        }
+        let cap: int = OcppRpc.Max(this.RateBurst, 1) * 1000
+        let now: int = Ocpp.MonoMs()
+        if (this.RateLastMs == 0) {
+            this.RateTokens = cap
+            this.RateLastMs = now
+        }
+        this.RateTokens = OcppRpc.Min(cap, this.RateTokens + (now - this.RateLastMs) * this.RateLimit)
+        this.RateLastMs = now
+        this.RateTokens = this.RateTokens - 1000
+        if (this.RateTokens >= 0) {
+            Async.FiberYield()
+            return
+        }
+        let waitMs: int = (0 - this.RateTokens) / this.RateLimit + 1
+        this.Throttled = this.Throttled + 1
+        this.ThrottledMs = this.ThrottledMs + waitMs
+        WsSession.Sleep(this.Session, waitMs)
+    }
+
     public bool IsConnected() { return this.State != "Closed" }
+
+    // Work in progress: an incoming CALL being handled, or an outgoing
+    // CALL waiting for its result.
+    public bool Busy() { return this.Rpc.Dispatching || this.Rpc.PendingId != "" }
+
+    // Close once the work in progress is done (the reader closes it).
+    public void RequestClose(int code, string reason) {
+        this.CloseCode = code
+        this.CloseReason = reason
+        this.CloseRequested = true
+    }
 
     public void Close(int code, string reason) {
         if (this.Session != null) { WsSession.Close(this.Session, code, reason) }
@@ -120,6 +183,27 @@ public class Station {
 
     public OcppResult CallWithTimeout(string action, JsonValue payload, int timeoutMs) {
         return this.Rpc.Call(action, payload, timeoutMs)
+    }
+
+    // Send a CALL from a new fiber and give the result to done (run
+    // guarded: an exception or fault in done is logged and counted).
+    public void CallAsync(string action, JsonValue payload, Closure<OcppResult, int> done) {
+        let me = this
+        let run = (x: int) => {
+            me.CallAndThen(action, payload, done)
+            return 0
+        }
+        Async.FiberSpawn(run, 0)
+    }
+
+    public void CallAndThen(string action, JsonValue payload, Closure<OcppResult, int> done) {
+        let r: OcppResult = this.Call(action, payload)
+        var rc: int = 0
+        @c { rc = amocpp_guard_call(done, 1, (void*) r, NULL, NULL); }
+        if (rc != 0) {
+            this.CallbackFailures = this.CallbackFailures + 1
+            this.Rpc.Log(action + " callback failed: " + Ocpp.LastFailure())
+        }
     }
 
     // 1.6: "Hard" / "Soft"; 2.x: "Immediate" / "OnIdle".

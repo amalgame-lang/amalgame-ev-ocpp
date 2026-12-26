@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.2.0 (unreleased)
+
+Robustness.
+
+- Failure containment: action handlers, the fallback, OnConnect /
+  OnDisconnect, the station and password checks, tasks, CallAsync
+  callbacks and the log closure run guarded. A `throw` or a fault
+  (SIGSEGV / SIGFPE / SIGBUS) becomes CALLERROR `InternalError` (handlers),
+  HTTP 500 (checks) or a logged, counted failure (hooks, tasks); the
+  process and the other stations keep running. Works across packages and
+  with stock amalgame-async (per-fiber guards on a trampoline stack).
+- Per-station limits: message size, rate limit with backpressure, ping /
+  pong timeout, handshake and write timeouts, connection cap
+  (`WithMaxMessageBytes`, `WithRateLimit`, `WithPing`,
+  `WithHandshakeTimeoutMs`, `WithWriteTimeoutMs`).
+- `Every(intervalMs, f)`, `Station.CallAsync(action, payload, done)`.
+- Graceful shutdown on SIGTERM / SIGINT and `Shutdown(graceMs)`.
+- Counters: `TotalHandlerFailures()`, `CallbackFailures`, `LastFailure`,
+  `Ocpp.Faults()`, `Ocpp.RssKib()`.
+- Tests: 243 (36 containment checks, `tests/robustness.py`), load at 1 000
+  and 5 000 stations, 30-minute endurance run; docs/robustness.md.
+
 ## v0.1.0 (unreleased)
 
 First version.

@@ -153,4 +153,306 @@ static inline const char* amocpp_schema_text(int64_t v) {
     return amocpp_schema_v21;
 }
 
+/* ════════════════════════════════════════════════════════════════
+ *  v0.2.0 — failure containment: guarded calls
+ * ════════════════════════════════════════════════════════════════
+ *
+ * amocpp_guard_call(f, ...) calls an Amalgame closure (a handler, a
+ * hook, a task) and returns 0 when it returned, 1 when it threw, 2 on
+ * a fault (SIGSEGV / SIGFPE / SIGBUS: a null object, an integer
+ * division by zero). The server answers InternalError and goes on.
+ *
+ * Why this is C and not an Amalgame try/catch (amc 0.9.5):
+ *  - amc keeps the catch target in `static AmalgameException _am_ex`
+ *    (_runtime.h): one copy per C translation unit, and `amc build`
+ *    compiles each package to its own object. A throw in application
+ *    code goes to the application's copy; a try in a package sets the
+ *    package's copy and never sees it (scratchpad bug 5).
+ *  - That target is one global, not one per fiber: a fiber that throws
+ *    after it parked can land in the catch of another fiber, on the
+ *    other fiber's stack (bug 4).
+ * So, on Linux:
+ *  - every translation unit that includes this header registers its
+ *    _am_ex (a constructor below); while a guard is active they all
+ *    point at one "trampoline" target that lives on a small stack of
+ *    its own;
+ *  - a throw lands on the trampoline, which looks up the innermost
+ *    guard of the fiber that is running (the thrower) and jumps there,
+ *    on that fiber's own stack;
+ *  - a fault is delivered the same way by the signal handler.
+ * Elsewhere the guard itself is the target (correct while no other
+ * guarded fiber parks in between).
+ *
+ * Not covered: a try/catch written in application code that spans a
+ * park (Sleep, a database query, Station.Call) can still catch another
+ * fiber's exception (needs per-fiber state in amc or amalgame-async);
+ * a throw in a package that does not include this header; stack
+ * overflow (fiber stacks are 64 KiB, without a guard page); a fault
+ * inside the allocator or OpenSSL (their state may be corrupt).
+ * The jump onto the trampoline stack is a cross-stack longjmp: a build
+ * with _FORTIFY_SOURCE turns longjmp into __longjmp_chk, which may
+ * refuse it (amc builds without it). */
+#include <signal.h>
+#include <setjmp.h>
+#include "Amalgame_Async.h"
+
+#if defined(__linux__) && !defined(AMOCPP_NO_TRAMPOLINE)
+#define AMOCPP_TRAMPOLINE 1
+#include <ucontext.h>
+#else
+#define AMOCPP_TRAMPOLINE 0
+#endif
+
+typedef struct amocpp_guard {
+    jmp_buf               env;      /* libc target (no trampoline) */
+    void*                 bjb[5];   /* __builtin_setjmp: trampoline / faults */
+    int64_t               fiber;
+    struct amocpp_guard*  next;     /* active guards, most recent first */
+    struct amocpp_guard*  prev;
+    volatile int          how;      /* 1 exception, 2 fault */
+    volatile int          sig;
+} amocpp_guard;
+
+#define AMOCPP_MAX_TU 32
+/* weak: one instance shared by every translation unit */
+__attribute__((weak)) AmalgameException* amocpp_tu_ex[AMOCPP_MAX_TU];
+__attribute__((weak)) jmp_buf amocpp_tu_saved[AMOCPP_MAX_TU];
+__attribute__((weak)) int amocpp_tu_n;
+__attribute__((weak)) amocpp_guard* amocpp_active;
+__attribute__((weak)) char* amocpp_failure_text;
+__attribute__((weak)) volatile int64_t amocpp_fault_count;
+__attribute__((weak)) int amocpp_fault_installed;
+__attribute__((weak)) jmp_buf amocpp_tramp_env;
+__attribute__((weak)) int amocpp_tramp_ready;
+
+__attribute__((constructor)) static void amocpp_register_tu(void) {
+    for (int i = 0; i < amocpp_tu_n; i++) if (amocpp_tu_ex[i] == &_am_ex) return;
+    if (amocpp_tu_n < AMOCPP_MAX_TU) amocpp_tu_ex[amocpp_tu_n++] = &_am_ex;
+}
+
+static inline int64_t amocpp_fiber_id(void) {
+    return _amasync_sched.current ? (int64_t) _amasync_sched.current->id : 0;
+}
+
+static inline amocpp_guard* amocpp_innermost(int64_t fiber) {
+    for (amocpp_guard* g = amocpp_active; g; g = g->next) if (g->fiber == fiber) return g;
+    return NULL;
+}
+
+__attribute__((noinline, noreturn)) static void amocpp_deliver(amocpp_guard* g, int how, int sig) {
+    g->how = how;
+    g->sig = sig;
+    __builtin_longjmp(g->bjb, 1);
+}
+
+static void amocpp_unhandled(void) {
+    for (int i = 0; i < amocpp_tu_n; i++) {
+        if (amocpp_tu_ex[i]->active) {
+            fprintf(stderr, "Unhandled exception: %s: %s\n", amocpp_tu_ex[i]->type, amocpp_tu_ex[i]->message);
+            break;
+        }
+    }
+    fflush(stderr);
+    exit(1);
+}
+
+#if AMOCPP_TRAMPOLINE
+/* The trampoline: a frame on its own stack whose setjmp is the catch
+ * target of every registered translation unit while a guard is active.
+ * It never returns; each throw re-enters it at the setjmp and leaves
+ * by jumping to the thrower's guard. */
+__attribute__((weak)) ucontext_t amocpp_tramp_back;
+__attribute__((weak)) ucontext_t amocpp_tramp_ctx;
+
+static void amocpp_tramp_fn(void) {
+    if (setjmp(amocpp_tramp_env) == 0) {
+        setcontext(&amocpp_tramp_back);
+    }
+    amocpp_guard* g = amocpp_innermost(amocpp_fiber_id());
+    if (g) amocpp_deliver(g, 1, 0);
+    amocpp_unhandled();
+}
+
+static inline void amocpp_tramp_init(void) {
+    if (amocpp_tramp_ready) return;
+    size_t n = 32768;
+    void* stack = malloc(n);
+    if (!stack) return;
+    getcontext(&amocpp_tramp_ctx);
+    amocpp_tramp_ctx.uc_stack.ss_sp = stack;
+    amocpp_tramp_ctx.uc_stack.ss_size = n;
+    amocpp_tramp_ctx.uc_link = NULL;
+    makecontext(&amocpp_tramp_ctx, amocpp_tramp_fn, 0);
+    swapcontext(&amocpp_tramp_back, &amocpp_tramp_ctx);
+    amocpp_tramp_ready = 1;
+}
+#endif
+
+/* Point every registered catch target at the trampoline (or at the
+ * most recent guard), or back at what it was before the first guard. */
+static inline void amocpp_rearm(void) {
+    for (int i = 0; i < amocpp_tu_n; i++) {
+        if (!amocpp_active) memcpy(&amocpp_tu_ex[i]->env, &amocpp_tu_saved[i], sizeof(jmp_buf));
+#if AMOCPP_TRAMPOLINE
+        else if (amocpp_tramp_ready) memcpy(&amocpp_tu_ex[i]->env, &amocpp_tramp_env, sizeof(jmp_buf));
+#endif
+        else memcpy(&amocpp_tu_ex[i]->env, &amocpp_active->env, sizeof(jmp_buf));
+    }
+}
+
+static inline void amocpp_link(amocpp_guard* g) {
+    if (!amocpp_active)
+        for (int i = 0; i < amocpp_tu_n; i++) memcpy(&amocpp_tu_saved[i], &amocpp_tu_ex[i]->env, sizeof(jmp_buf));
+    g->prev = NULL;
+    g->next = amocpp_active;
+    if (amocpp_active) amocpp_active->prev = g;
+    amocpp_active = g;
+}
+
+static inline void amocpp_unlink(amocpp_guard* g) {
+    if (g->prev) g->prev->next = g->next; else amocpp_active = g->next;
+    if (g->next) g->next->prev = g->prev;
+    g->next = g->prev = NULL;
+}
+
+static inline void amocpp_set_failure(const char* type, const char* msg) {
+    const char* t = type && type[0] ? type : "Error";
+    const char* m = msg ? msg : "";
+    size_t n = strlen(t) + strlen(m) + 3;
+    char* b = (char*) GC_MALLOC_ATOMIC(n);
+    if (m[0]) snprintf(b, n, "%s: %s", t, m); else snprintf(b, n, "%s", t);
+    amocpp_failure_text = b;
+}
+
+/* The exception in flight: whichever registered _am_ex is active. */
+static inline void amocpp_take_exception(void) {
+    for (int i = 0; i < amocpp_tu_n; i++) {
+        AmalgameException* e = amocpp_tu_ex[i];
+        if (e->active) {
+            amocpp_set_failure(e->type, e->message);
+            e->active = 0;
+            return;
+        }
+    }
+    amocpp_set_failure("Error", "");
+}
+
+/* 0 = returned (*out = result), 1 = threw, 2 = fault. The text of the
+ * failure is in amocpp_failure_text. */
+__attribute__((noinline)) static int amocpp_guard_call(AmalgameClosure* f, int arity, void* a, void* b, void** out) {
+    amocpp_guard g;
+    memset(&g, 0, sizeof g);
+    g.fiber = amocpp_fiber_id();
+#if AMOCPP_TRAMPOLINE
+    amocpp_tramp_init();
+#endif
+    if (__builtin_setjmp(g.bjb)) goto failed;
+    if (setjmp(g.env)) {
+        /* no trampoline: the throw came straight here */
+        g.how = 1;
+        goto failed;
+    }
+    amocpp_link(&g);
+    amocpp_rearm();
+    {
+        void* r = arity == 2 ? AmalgameClosure_call2(f, a, b) : AmalgameClosure_call1(f, a);
+        if (out) *out = r;
+    }
+    amocpp_unlink(&g);
+    amocpp_rearm();
+    return 0;
+failed:
+    amocpp_unlink(&g);
+    amocpp_rearm();
+    if (g.how == 2) {
+        amocpp_set_failure("Fault",
+            g.sig == SIGSEGV ? "SIGSEGV: invalid memory access (a null object?)" :
+            g.sig == SIGFPE  ? "SIGFPE: arithmetic error (an integer division by zero?)" :
+                               "SIGBUS: bus error");
+        return 2;
+    }
+    amocpp_take_exception();
+    return 1;
+}
+
+static inline char* amocpp_failure(void) {
+    return amocpp_failure_text ? amocpp_failure_text : (char*) "";
+}
+
+#ifndef _WIN32
+/* Runs on the alternate signal stack. No allocation here: the guard
+ * builds the message once back on its own stack. */
+static void amocpp_on_fault(int sig, siginfo_t* si, void* uc) {
+    (void) si; (void) uc;
+    amocpp_guard* g = amocpp_innermost(amocpp_fiber_id());
+    if (g) {
+        amocpp_fault_count++;
+        amocpp_deliver(g, 2, sig);   /* SA_NODEFER: the signal stays unblocked */
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+#endif
+
+/* Install the SIGSEGV / SIGFPE / SIGBUS handler once, on an alternate
+ * stack. Outside a guard the signal keeps its default action. */
+static inline void amocpp_install_fault_guard(void) {
+#ifndef _WIN32
+    if (amocpp_fault_installed) return;
+    amocpp_fault_installed = 1;
+    stack_t ss;
+    size_t n = 65536;
+    ss.ss_sp = malloc(n);
+    ss.ss_size = n;
+    ss.ss_flags = 0;
+    if (ss.ss_sp) sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = amocpp_on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGFPE, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+#endif
+}
+
+static inline int64_t amocpp_faults(void) { return (int64_t) amocpp_fault_count; }
+
+/* SIGTERM / SIGINT: Csms replaces the handler that net-http installs
+ * (which stops the accept loop and cancels every connection at once)
+ * with one that only raises a flag; a Csms fiber sees it and runs the
+ * graceful shutdown. */
+__attribute__((weak)) volatile sig_atomic_t amocpp_term_flag;
+#ifndef _WIN32
+static void amocpp_on_term(int sig) { (void) sig; amocpp_term_flag = 1; }
+#endif
+static inline void amocpp_install_term_handler(void) {
+#ifndef _WIN32
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = amocpp_on_term;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+#endif
+}
+static inline int amocpp_term_requested(void) { return amocpp_term_flag ? 1 : 0; }
+static inline void amocpp_term_clear(void) { amocpp_term_flag = 0; }
+
+/* Process resident set size in KiB (Linux; 0 elsewhere). */
+static inline int64_t amocpp_rss_kib(void) {
+#ifdef __linux__
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long pages = 0, rss = 0;
+    int n = fscanf(f, "%ld %ld", &pages, &rss);
+    fclose(f);
+    if (n != 2) return 0;
+    return (int64_t) rss * (sysconf(_SC_PAGESIZE) / 1024);
+#else
+    return 0;
+#endif
+}
+
 #endif

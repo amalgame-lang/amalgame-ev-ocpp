@@ -12,7 +12,23 @@
 //   slow           answer after 1500 ms
 //   results        data = the results so far
 //   stats          data = malformed/late/sent counters of this station
-//   stop           shut the server down
+//   stop           shut the server down (Http1.RequestShutdown)
+//   shutdown       graceful Csms.Shutdown(3000)
+// failure containment (v0.2.0):
+//   throw          the handler throws a string
+//   throw-obj      the handler throws an object
+//   null           the handler uses a null object (SIGSEGV)
+//   div            the handler divides by zero (SIGFPE)
+//   park-throw     the handler sleeps <data> ms, then throws
+//   park-ok        the handler sleeps <data> ms, then answers
+//   call-throw     a CallAsync callback throws
+//   failures       data = handler / callback failure counters
+//
+// OCPP_ROBUST=1 sets small limits for tests/robustness.py: 64 KiB
+// frames, 20 msg/s (burst 20), ping 1000 ms + 1000 ms, handshake
+// 1000 ms, shutdown grace 3000 ms; station ROB-CHECKTHROW makes the
+// connection check throw, ROB-HOOKTHROW the OnConnect hook; a task
+// that throws runs every 200 ms.
 
 namespace App
 
@@ -74,7 +90,22 @@ public class Program {
         if (profile >= 2) { csms.WithTls(Args_Get(3), Args_Get(4)) }
         if (profile == 3) { csms.WithClientCa(Args_Get(5)) }
         csms.WithPasswordCheck((id: string, pw: string) => pw == "pw-" + id)
-        csms.WithStationCheck((id: string) => !String_StartsWith(id, "UNKNOWN"))
+        csms.WithStationCheck((id: string) => {
+            if (id == "ROB-CHECKTHROW") { throw "station check failed on purpose" }
+            return !String_StartsWith(id, "UNKNOWN")
+        })
+        if (Env_Get("OCPP_ROBUST") != "") {
+            csms.WithMaxMessageBytes(65536).WithRateLimit(20, 20).WithPing(1000, 1000)
+            csms.WithHandshakeTimeoutMs(1000).WithShutdownGraceMs(3000)
+            csms.WithOnConnect((st: Station) => {
+                if (st.Id == "ROB-HOOKTHROW") { throw "OnConnect failed on purpose" }
+                return 0
+            })
+            csms.Every(200, (x: int) => {
+                throw "task failed on purpose"
+                return 0
+            })
+        }
         if (Env_Get("OCPP_TEST_LOG") != "") {
             csms.WithLog((msg: string) => {
                 Console.WriteLine("[csms] " + msg)
@@ -155,6 +186,47 @@ public class Program {
             }
             if (msg == "stop") {
                 Http1.RequestShutdown()
+            }
+            if (msg == "shutdown") {
+                csms.Shutdown(3000)
+            }
+            if (msg == "throw") {
+                throw "handler failed on purpose"
+            }
+            if (msg == "throw-obj") {
+                throw st
+            }
+            if (msg == "null") {
+                let nobody: Station = csms.Find("NO-SUCH-STATION")
+                OcppJson.PutStr(p, "data", nobody.Id)
+            }
+            if (msg == "div") {
+                let zero: int = String_ToInt(OcppJson.Str(req.Payload, "data"))
+                OcppJson.PutInt(p, "x", 10 / zero)
+            }
+            if (msg == "park-throw") {
+                Async.FiberSleep(String_ToInt(OcppJson.Str(req.Payload, "data")))
+                throw "thrown after a park"
+            }
+            if (msg == "park-ok") {
+                Async.FiberSleep(String_ToInt(OcppJson.Str(req.Payload, "data")))
+                OcppJson.PutStr(p, "data", "parked-ok")
+            }
+            if (msg == "call-throw") {
+                st.CallAsync("ClearCache", OcppJson.NewObject(), (r: OcppResult) => {
+                    st.SetAttribute("results", Program.Line("ClearCache", r))
+                    throw "callback failed on purpose"
+                    return 0
+                })
+            }
+            if (msg == "failures") {
+                OcppJson.PutStr(p, "data", "handler=" + String_FromInt(csms.TotalHandlerFailures())
+                    + ";station=" + String_FromInt(st.Rpc.HandlerFailures)
+                    + ";callback=" + String_FromInt(st.CallbackFailures)
+                    + ";hooks=" + String_FromInt(csms.CallbackFailures)
+                    + ";faults=" + String_FromInt(Ocpp.Faults())
+                    + ";throttled=" + String_FromInt(st.Throttled)
+                    + ";results=" + st.Attribute("results"))
             }
             return p
         })

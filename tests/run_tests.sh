@@ -115,6 +115,34 @@ for f in csms1 csms2 csms3; do
     fi
 done
 
+echo; echo "── robustness: flood, huge frames, slowloris, ping, hooks, shutdown ──"
+P4=$((P1 + 3))
+OCPP_ROBUST=1 OCPP_TEST_LOG=1 "$PROJ/csms_server" "$P4" 0 > "$BUILD_DIR/csms4.log" 2>&1 &
+RPID=$!
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$P4") 2>/dev/null && break; sleep 0.1; done
+if command -v python3 >/dev/null 2>&1; then
+    OUT="$(ulimit -n 4096 2>/dev/null; timeout 120 python3 -I "$SCRIPT_DIR/robustness.py" 127.0.0.1 "$P4" "$RPID" 2>&1)"
+    tally "$OUT"
+    echo "$OUT" | grep -E '^robustness:' || { echo -e "${RED}FAIL${NC} robustness.py did not finish"; echo "$OUT" | tail -5; FAIL=$((FAIL + 1)); }
+    # the last test sent SIGTERM: the server must stop by itself, cleanly
+    for _ in $(seq 1 80); do kill -0 "$RPID" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$RPID" 2>/dev/null; then
+        echo -e "  ${RED}FAIL${NC} the CSMS did not stop after SIGTERM"; FAIL=$((FAIL + 1)); kill -9 "$RPID"
+    else
+        wait "$RPID"; RRC=$?
+        if [ "$RRC" -eq 0 ] && grep -q "csms stopped rc=0" "$BUILD_DIR/csms4.log"; then
+            echo -e "  ${GREEN}PASS${NC} the CSMS stopped by itself after the graceful shutdown (exit 0)"; PASS=$((PASS + 1))
+        else
+            echo -e "  ${RED}FAIL${NC} the CSMS exit after SIGTERM: $RRC"; tail -5 "$BUILD_DIR/csms4.log"; FAIL=$((FAIL + 1))
+        fi
+    fi
+    if grep -qiE "segmentation|abort|unhandled" "$BUILD_DIR/csms4.log"; then
+        echo -e "${RED}FAIL${NC} csms4 crashed:"; tail -5 "$BUILD_DIR/csms4.log"; FAIL=$((FAIL + 1))
+    fi
+else
+    echo -e "  ${RED}FAIL${NC} python3 not found (needed by tests/robustness.py)"; FAIL=$((FAIL + 1)); kill "$RPID"
+fi
+
 echo; echo "── examples build ──"
 for ex in minimal/minimal csms/station; do
     build "$(basename $ex)" "$PKG_ROOT/examples/$(dirname $ex)" && { echo -e "  ${GREEN}PASS${NC} examples/$ex builds"; PASS=$((PASS + 1)); }

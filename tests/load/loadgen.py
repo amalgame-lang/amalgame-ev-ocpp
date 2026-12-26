@@ -3,7 +3,7 @@
 
     loadgen.py <host> <port> <stations> <seconds> [period_s] [ramp_per_s]
 
-Each station connects to /ocpp/LOAD-<n> (versions 1.6 / 2.0.1 / 2.1 in
+Each station connects to /ocpp/<prefix>-<n> (versions 1.6 / 2.0.1 / 2.1 in
 turn, no authentication: run the CSMS with security profile 0), sends a
 BootNotification, then every period_s seconds (default 10, random phase)
 a Heartbeat, a StatusNotification or a MeterValues, and measures the time
@@ -14,12 +14,17 @@ import asyncio, base64, json, os, random, struct, sys, time
 HOST, PORT, N, DUR = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
 PERIOD = float(sys.argv[5]) if len(sys.argv) > 5 else 10.0
 RAMP = float(sys.argv[6]) if len(sys.argv) > 6 else 250.0
+# LOADGEN_PREFIX: station ids are <prefix>-<n> (several generators at once)
+# LOADGEN_CHURN: if > 0, each station disconnects and reconnects (new
+# boot) after about that many seconds, again and again
+PREFIX = os.environ.get("LOADGEN_PREFIX", "LOAD")
+CHURN = float(os.environ.get("LOADGEN_CHURN", "0"))
 VERSIONS = ["1.6", "2.0.1", "2.1"]
 
 lat = []            # seconds, after boot
 boot_lat = []
 stats = {"connected": 0, "connect_failed": 0, "boot_failed": 0, "errors": 0,
-         "timeouts": 0, "dropped": 0, "calls": 0}
+         "timeouts": 0, "dropped": 0, "calls": 0, "reconnects": 0}
 
 
 def now_iso():
@@ -92,39 +97,57 @@ async def call(r, w, version, action, k, mid):
     return time.perf_counter() - t0
 
 
+async def connect(n, version):
+    r, w = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), 30)
+    key = base64.b64encode(os.urandom(16)).decode()
+    w.write((f"GET /ocpp/{PREFIX}-{n} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n"
+             f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+             f"Sec-WebSocket-Protocol: ocpp{version}\r\n\r\n").encode())
+    head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 30)
+    if not head.startswith(b"HTTP/1.1 101"):
+        w.close()
+        raise OSError(head[:40])
+    return r, w
+
+
 async def station(n, t_end):
     version = VERSIONS[n % 3]
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection(HOST, PORT), 30)
-        key = base64.b64encode(os.urandom(16)).decode()
-        w.write((f"GET /ocpp/LOAD-{n} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\n"
-                 f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
-                 f"Sec-WebSocket-Protocol: ocpp{version}\r\n\r\n").encode())
-        head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 30)
-        if not head.startswith(b"HTTP/1.1 101"):
-            raise OSError(head[:40])
-    except Exception:
-        stats["connect_failed"] += 1
-        return
-    stats["connected"] += 1
+    first = True
     k = 0
-    try:
-        d = await call(r, w, version, "BootNotification", 0, f"b{n}")
-        if d is None:
-            stats["boot_failed"] += 1
+    while time.monotonic() < t_end:
+        try:
+            r, w = await connect(n, version)
+        except Exception:
+            stats["connect_failed"] += 1
             return
-        boot_lat.append(d)
-        await asyncio.sleep(random.random() * PERIOD)
-        actions = ["Heartbeat", "MeterValues", "StatusNotification", "MeterValues"]
-        while time.monotonic() < t_end:
-            k += 1
-            d = await call(r, w, version, actions[k % 4], k, f"m{n}-{k}")
-            if d is not None:
-                lat.append(d)
-            await asyncio.sleep(PERIOD)
-        w.close()
-    except (EOFError, ConnectionError, asyncio.IncompleteReadError, OSError):
-        stats["dropped"] += 1
+        if first:
+            stats["connected"] += 1
+        else:
+            stats["reconnects"] += 1
+        session_end = t_end
+        if CHURN > 0:
+            session_end = min(t_end, time.monotonic() + CHURN * (0.5 + random.random()))
+        try:
+            d = await call(r, w, version, "BootNotification", 0, f"b{n}-{k}")
+            if d is None:
+                stats["boot_failed"] += 1
+                w.close()
+                return
+            boot_lat.append(d)
+            if first:
+                await asyncio.sleep(random.random() * PERIOD)
+            first = False
+            actions = ["Heartbeat", "MeterValues", "StatusNotification", "MeterValues"]
+            while time.monotonic() < session_end:
+                k += 1
+                d = await call(r, w, version, actions[k % 4], k, f"m{n}-{k}")
+                if d is not None:
+                    lat.append(d)
+                await asyncio.sleep(PERIOD)
+            w.close()
+        except (EOFError, ConnectionError, asyncio.IncompleteReadError, OSError):
+            stats["dropped"] += 1
+            return
 
 
 def pct(xs, p):

@@ -123,7 +123,9 @@ public class OcppRpc {
     public ErrorsReceived:   int       // CALLERRORs we got
     public Malformed:        int       // frames we could not use
     public LateResults:      int       // results with no matching CALL
+    public HandlerFailures:  int       // handlers that threw or faulted (answered InternalError)
     public Closed:           bool
+    public Dispatching:      bool      // an incoming CALL is being handled
 
     public OcppRpc(string version) {
         this.Version = version
@@ -148,13 +150,17 @@ public class OcppRpc {
         this.ErrorsReceived = 0
         this.Malformed = 0
         this.LateResults = 0
+        this.HandlerFailures = 0
         this.Closed = false
+        this.Dispatching = false
     }
 
+    // A log function that throws is ignored (the message is lost).
     public void Log(string msg) {
         if (this.LogFn != null) {
             let f: Closure<string, int> = this.LogFn
-            f(this.StationId + ": " + msg)
+            let text: string = this.StationId + ": " + msg
+            @c { amocpp_guard_call(f, 1, (void*) text, NULL, NULL); }
         }
     }
 
@@ -338,17 +344,26 @@ public class OcppRpc {
         req.Station = this.Station
         req.Sim = this.Sim
         req.Unconfirmed = f.Type == 6
+        // The handler runs guarded: an exception it throws, or a fault
+        // (null object, division by zero), is answered with InternalError
+        // and logged; the connection and the server go on.
         var resp: JsonValue = null
-        if (this.Handlers.Has(f.Action)) {
-            let h: Closure<OcppRequest, JsonValue> = this.Handlers.Get(f.Action)
-            resp = h(req)
+        var rc: int = 0
+        var h: Closure<OcppRequest, JsonValue> = this.Fallback
+        if (this.Handlers.Has(f.Action)) { h = this.Handlers.Get(f.Action) }
+        if (h == null) {
+            req.Error(Ocpp.NotSupported(), f.Action + " is not supported")
         } else {
-            if (this.Fallback != null) {
-                let fb: Closure<OcppRequest, JsonValue> = this.Fallback
-                resp = fb(req)
-            } else {
-                req.Error(Ocpp.NotSupported(), f.Action + " is not supported")
-            }
+            this.Dispatching = true
+            @c { void* out = NULL; rc = amocpp_guard_call(h, 1, (void*) req, NULL, &out); resp = (__typeof__(resp)) out; }
+            this.Dispatching = false
+        }
+        if (rc != 0) {
+            this.HandlerFailures = this.HandlerFailures + 1
+            this.ErrorsSent = this.ErrorsSent + 1
+            this.Log(f.Action + " handler failed: " + Ocpp.LastFailure())
+            this.Reply(f, OcppFrame.EncodeError(f.Id, Ocpp.InternalError(), "internal error while handling " + f.Action, null))
+            return
         }
         if (req.ErrorCode != "") {
             this.ErrorsSent = this.ErrorsSent + 1
@@ -375,6 +390,11 @@ public class OcppRpc {
 
     public static int Min(int a, int b) {
         if (a < b) { return a }
+        return b
+    }
+
+    public static int Max(int a, int b) {
+        if (a > b) { return a }
         return b
     }
 }

@@ -202,51 +202,77 @@ tests/run_tests.sh [path/to/amc]
 
 Builds against sibling checkouts of the dependencies (or
 `~/.amalgame/packages`), creates throwaway certificates with openssl and
-runs three CSMS (profiles 1, 2, 3, ports 18310-18312, `OCPP_TEST_PORT` to
-move them):
+runs four CSMS (profiles 1, 2, 3 and a robustness one, ports 18310-18313,
+`OCPP_TEST_PORT` to move them):
 
 - unit tests (45): frames, error code names, validation per version,
   typed messages, helpers;
-- client tests (140), for each version: handshake, boot, heartbeat, a full
+- client tests (176), for each version: handshake, boot, heartbeat, a full
   charging session, the CSMS commands, a command sent from inside a
   handler, timeouts on both sides with the late answer dropped, one CALL
-  at a time, 17 to 21 malformed or invalid frames; then subprotocol
+  at a time, 17 to 21 malformed or invalid frames, failure containment
+  (handlers that throw, dereference null, divide by zero, while another
+  station is parked in a call; failing callbacks); then subprotocol
   preference and refusal, authentication failures, a Pending boot, a
   reconnecting station, profile 2 and profile 3 (good certificate,
-  certificate of another station, none).
+  certificate of another station, none);
+- robustness (18 + clean exit): flood, huge frames, slowloris, trickle,
+  half-open and silent stations, failing hooks, graceful shutdown on
+  SIGTERM (`tests/robustness.py`);
+- the examples build.
+
+Result on WSL 2 Debian, amc 0.9.5: 243 passed, 0 failed.
 
 ### Load
 
 `tests/load/loadgen.py <host> <port> <stations> <seconds> [period] [ramp]`
 (Python standard library) connects stations in turn on 1.6, 2.0.1 and
 2.1, boots them, then sends a Heartbeat, StatusNotification or
-MeterValues every period seconds and measures the time to each answer.
-Against `tests/csms_server` (profile 0, validation on), one process,
-WSL 2 Debian, 12 cores, 23 GB, quiet machine, loopback:
+MeterValues every period seconds and measures the time to each answer
+(`LOADGEN_PREFIX` names the stations, `LOADGEN_CHURN` makes them
+reconnect). Against `tests/csms_server` (profile 0, validation on, default
+limits), one process, WSL 2 Debian, 12 cores:
 
 | Stations | Period | Messages/s | Server CPU | Server RSS | p50 / p95 / p99 / max | Failures |
 |---|---|---|---|---|---|---|
-| 1 000 | 10 s | 104 | 3.8 % of a core | 224 MB | 0.8 / 1.4 / 1.8 / 33 ms | 0 |
-| 5 000 | 10 s | 572 | 25 % | 942 MB | 0.8 / 3.3 / 47 / 207 ms | 0 |
-| 5 000 | 2 s | 2 839 | 51 % | 961 MB | 2.4 / 129 / 152 / 285 ms | 0 |
+| 1 000 | 10 s | 103 | 3.9 % of a core | 233 MB | 0.9 / 1.5 / 2.0 / 56 ms | 0 |
+| 5 000 | 10 s | 573 | 20 % | 943 MB | 0.5 / 2.1 / 49 / 155 ms | 0 |
+| 5 000 | 2 s | 2 842 | 48 % | 951 MB | 2.6 / 149 / 158 / 162 ms | 0 |
 
-Memory is about 190 KB per connected station (64 KiB fiber stack, socket
-buffers, JSON values, GC headroom). In the last run the Python load
-generator is the bottleneck (one core, single-threaded), so the latencies
-measure it as much as the CSMS. Not measured: TLS (profiles 2 and 3)
-under load, long runs (hours), several CSMS processes.
+One core saturates around 5 000 messages/s. A 30-minute run with 2 000
+stations reconnecting every 5 minutes (731 050 calls, 10 983
+reconnections) had no error and a flat memory profile (RSS 466 → 471 MB
+over the last 80 %). Details, conditions and the robustness numbers:
+[docs/robustness.md](docs/robustness.md).
 
-## Limits (v0.1.0)
+## Robustness (v0.2.0)
 
-- The CSMS runs in one thread (fibers). CPU-heavy handlers delay every
-  station; an exception thrown by a handler ends the process (do not
-  `throw` across fibers).
+- A handler, hook, task or callback that throws or faults (null object,
+  division by zero) does not end the process: the CALL gets
+  `InternalError`, the failure is logged and counted
+  (`TotalHandlerFailures()`, `CallbackFailures`, `LastFailure`).
+- Per-station limits: frame size (`WithMaxMessageBytes`, 256 KiB), rate
+  with backpressure (`WithRateLimit`, 50/s burst 200), handshake and write
+  timeouts, ping / pong (`WithPing`), connection cap.
+- `Every(intervalMs, f)` runs guarded periodic tasks on the scheduler.
+- Graceful shutdown on SIGTERM / SIGINT or `Shutdown(graceMs)`: 503 for new
+  connections, Close 1001 once each station has no call in progress, then
+  `Serve()` returns 0.
+- One thread of fibers (see docs/robustness.md for why, and how to scale
+  out). What cannot be contained (a `try` of your own across a fiber park,
+  stack overflow, faults in libgc / OpenSSL...) is listed there too.
+
+## Limits
+
+- The CSMS runs in one thread (fibers): CPU-heavy handlers delay every
+  station.
 - No persistence of its own: pending calls and station state live in
   memory (see the example for a database).
 - Not implemented: OCPP 2.x security features beyond the transport
   (certificate management messages are typed and validated, but the CSMS
   answers NotSupported), smart-charging logic, offline message queues on
-  the simulator, binary WebSocket frames, OCPI.
+  the simulator, binary WebSocket frames. OCPI is a separate package
+  (amalgame-ev-ocpi).
 - The 2.1 SEND message is supported in the frames; no stream state
   (`OpenPeriodicEventStream`) is kept.
 
