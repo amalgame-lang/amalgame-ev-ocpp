@@ -1,0 +1,167 @@
+// amalgame-ev-ocpp — JSON helpers used by the generated message classes
+// and by the RPC layer. Thin layer over Amalgame.Formats.Json: typed
+// reads that return the zero value when a key is missing, and writes
+// that replace an existing key instead of appending a duplicate.
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+
+public class OcppJson {
+    public OcppJson() {}
+
+    public static JsonValue NewObject() {
+        let v = new JsonValue()
+        v.SetObject(new List<string>(), new List<JsonValue>())
+        return v
+    }
+
+    public static JsonValue NewArray() {
+        let v = new JsonValue()
+        v.SetArray(new List<JsonValue>())
+        return v
+    }
+
+    // ── reads ─────────────────────────────────────────
+    public static JsonValue Get(JsonValue j, string k) {
+        if (j == null) { return new JsonValue() }
+        return j.Get(k)
+    }
+
+    public static string Str(JsonValue j, string k) {
+        if (j == null) { return "" }
+        return j.Get(k).AsString()
+    }
+
+    public static int Int(JsonValue j, string k) {
+        if (j == null) { return 0 }
+        let v: JsonValue = j.Get(k)
+        if (v.IsFloat()) { return OcppJson.FloatToInt(v.AsFloat()) }
+        return v.AsInt()
+    }
+
+    // A JSON number as a float, whether it was written 6 or 6.0.
+    public static float Num(JsonValue j, string k) {
+        if (j == null) { return 0.0 }
+        return OcppJson.AsNum(j.Get(k))
+    }
+
+    public static float AsNum(JsonValue v) {
+        if (v.IsInt()) { return OcppJson.IntToFloat(v.AsInt()) }
+        return v.AsFloat()
+    }
+
+    public static bool Bool(JsonValue j, string k) {
+        if (j == null) { return false }
+        return j.Get(k).AsBool()
+    }
+
+    // The object under k; a new, detached empty object when missing
+    // (set it back with Put to keep changes).
+    public static JsonValue Obj(JsonValue j, string k) {
+        if (j != null) {
+            let v: JsonValue = j.Get(k)
+            if (v.IsObject()) { return v }
+        }
+        return OcppJson.NewObject()
+    }
+
+    public static int Count(JsonValue j, string k) {
+        if (j == null) { return 0 }
+        let v: JsonValue = j.Get(k)
+        if (!v.IsArray()) { return 0 }
+        return v.Length()
+    }
+
+    public static JsonValue At(JsonValue j, string k, int i) {
+        if (j == null) { return new JsonValue() }
+        return j.Get(k).At(i)
+    }
+
+    public static string StrAt(JsonValue j, string k, int i) { return OcppJson.At(j, k, i).AsString() }
+    public static int IntAt(JsonValue j, string k, int i) { return OcppJson.At(j, k, i).AsInt() }
+    public static float NumAt(JsonValue j, string k, int i) { return OcppJson.AsNum(OcppJson.At(j, k, i)) }
+    public static bool BoolAt(JsonValue j, string k, int i) { return OcppJson.At(j, k, i).AsBool() }
+
+    // ── writes ────────────────────────────────────────
+    public static void Put(JsonValue j, string k, JsonValue v) {
+        if (j == null) { return }
+        if (!j.IsObject()) {
+            j.SetObject(new List<string>(), new List<JsonValue>())
+        }
+        let keys: List<string> = j.Keys()
+        let vals: List<JsonValue> = j.Values()
+        let n: int = keys.Count()
+        for i in 0..n {
+            if (keys.Get(i) == k) {
+                vals.Set(i, v)
+                return
+            }
+        }
+        j.AppendEntry(k, v)
+    }
+
+    public static void PutStr(JsonValue j, string k, string v) { OcppJson.Put(j, k, Json.OfString(v)) }
+    public static void PutInt(JsonValue j, string k, int v) { OcppJson.Put(j, k, Json.OfInt(v)) }
+    public static void PutNum(JsonValue j, string k, float v) { OcppJson.Put(j, k, Json.OfFloat(v)) }
+    public static void PutBool(JsonValue j, string k, bool v) { OcppJson.Put(j, k, Json.OfBool(v)) }
+
+    // Remove k from an object (no-op when absent).
+    public static void Remove(JsonValue j, string k) {
+        if (j == null || !j.IsObject()) { return }
+        let keys: List<string> = j.Keys()
+        let vals: List<JsonValue> = j.Values()
+        let nk = new List<string>()
+        let nv = new List<JsonValue>()
+        let n: int = keys.Count()
+        for i in 0..n {
+            if (keys.Get(i) != k) {
+                nk.Add(keys.Get(i))
+                nv.Add(vals.Get(i))
+            }
+        }
+        j.SetObject(nk, nv)
+    }
+
+    // Append to the array under k, creating it when missing.
+    public static void Add(JsonValue j, string k, JsonValue v) {
+        if (j == null) { return }
+        var arr: JsonValue = j.Get(k)
+        if (!arr.IsArray()) {
+            arr = OcppJson.NewArray()
+            OcppJson.Put(j, k, arr)
+        }
+        arr.AppendItem(v)
+    }
+
+    public static void AddStr(JsonValue j, string k, string v) { OcppJson.Add(j, k, Json.OfString(v)) }
+    public static void AddInt(JsonValue j, string k, int v) { OcppJson.Add(j, k, Json.OfInt(v)) }
+    public static void AddNum(JsonValue j, string k, float v) { OcppJson.Add(j, k, Json.OfFloat(v)) }
+    public static void AddBool(JsonValue j, string k, bool v) { OcppJson.Add(j, k, Json.OfBool(v)) }
+
+    // ── small builders for hand-written payloads ──────
+    public static JsonValue Obj1(string k, JsonValue v) {
+        let o = OcppJson.NewObject()
+        o.AppendEntry(k, v)
+        return o
+    }
+
+    public static JsonValue Parse(string text) {
+        let r: JsonResult = Json.Parse(text)
+        if (!r.Ok) { return null }
+        return r.Value
+    }
+
+    // ── numeric conversions (no cast syntax in the language yet) ──
+    public static float IntToFloat(int n) {
+        var r: float = 0.0
+        @c { r = (double) n; }
+        return r
+    }
+
+    public static int FloatToInt(float x) {
+        var r: int = 0
+        @c { r = (int64_t) x; }
+        return r
+    }
+}

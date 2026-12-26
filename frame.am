@@ -1,0 +1,144 @@
+// amalgame-ev-ocpp — OCPP-J RPC frames.
+//
+//   CALL             [2, "<id>", "<Action>", {payload}]
+//   CALLRESULT       [3, "<id>", {payload}]
+//   CALLERROR        [4, "<id>", "<errorCode>", "<errorDescription>", {details}]
+//   CALLRESULTERROR  [5, "<id>", "<errorCode>", "<errorDescription>", {details}]   (2.1)
+//   SEND             [6, "<id>", "<Action>", {payload}]                           (2.1)
+//
+// OcppFrame.Parse never fails: a frame that is not valid comes back with
+// Valid = false, the error code to answer with (Problem, named for the
+// version) and the message id when one could be read ("-1" otherwise).
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+
+public class OcppFrame {
+    public Type:             int         // 2..6 as received, 0 when unreadable
+    public Valid:            bool
+    public Id:               string
+    public Action:           string      // CALL, SEND
+    public Payload:          JsonValue   // CALL, SEND, CALLRESULT
+    public ErrorCode:        string      // CALLERROR, CALLRESULTERROR
+    public ErrorDescription: string
+    public ErrorDetails:     JsonValue
+    public Problem:          string      // when !Valid: error code to answer with
+    public ProblemText:      string
+
+    public OcppFrame() {
+        this.Type = 0
+        this.Valid = false
+        this.Id = "-1"
+        this.Action = ""
+        this.Payload = null
+        this.ErrorCode = ""
+        this.ErrorDescription = ""
+        this.ErrorDetails = null
+        this.Problem = ""
+        this.ProblemText = ""
+    }
+
+    private OcppFrame Fail(string code, string text) {
+        this.Valid = false
+        this.Problem = code
+        this.ProblemText = text
+        return this
+    }
+
+    // Highest message type number of a version (4, or 6 for 2.1).
+    public static int MaxType(string version) {
+        if (version == "2.1") { return 6 }
+        return 4
+    }
+
+    public static OcppFrame Parse(string text, string version) {
+        let f = new OcppFrame()
+        let r: JsonResult = Json.Parse(text)
+        if (!r.Ok) { return f.Fail(Ocpp.RpcError(version), "message is not valid JSON") }
+        let a: JsonValue = r.Value
+        if (!a.IsArray()) { return f.Fail(Ocpp.RpcError(version), "message is not a JSON array") }
+        let n: int = a.Length()
+        if (n >= 2 && a.At(1).IsString()) { f.Id = a.At(1).AsString() }
+        if (n < 3) { return f.Fail(Ocpp.RpcError(version), "message has fewer than 3 elements") }
+        if (!a.At(0).IsInt()) { return f.Fail(Ocpp.RpcError(version), "message type is not an integer") }
+        f.Type = a.At(0).AsInt()
+        if (!a.At(1).IsString()) {
+            f.Id = "-1"
+            return f.Fail(Ocpp.RpcError(version), "message id is not a string")
+        }
+        if (version != "1.6" && Ocpp.Utf8Length(f.Id) > 36) {
+            return f.Fail(Ocpp.RpcError(version), "message id longer than 36 characters")
+        }
+        if (f.Type < 2 || f.Type > OcppFrame.MaxType(version)) {
+            return f.Fail(Ocpp.MessageTypeError(version), "message type " + String_FromInt(f.Type) + " is not supported")
+        }
+        if (f.Type == 2 || f.Type == 6) {
+            if (n != 4) { return f.Fail(Ocpp.RpcError(version), "CALL must have 4 elements") }
+            if (!a.At(2).IsString() || a.At(2).AsString() == "") {
+                return f.Fail(Ocpp.RpcError(version), "action is not a string")
+            }
+            f.Action = a.At(2).AsString()
+            if (!a.At(3).IsObject()) { return f.Fail(Ocpp.FormatViolation(version), "payload is not a JSON object") }
+            f.Payload = a.At(3)
+            f.Valid = true
+            return f
+        }
+        if (f.Type == 3) {
+            if (n != 3) { return f.Fail(Ocpp.RpcError(version), "CALLRESULT must have 3 elements") }
+            if (!a.At(2).IsObject()) { return f.Fail(Ocpp.FormatViolation(version), "payload is not a JSON object") }
+            f.Payload = a.At(2)
+            f.Valid = true
+            return f
+        }
+        // 4 CALLERROR, 5 CALLRESULTERROR: [t, id, code, description, details]
+        if (n < 4 || n > 5) { return f.Fail(Ocpp.RpcError(version), "CALLERROR must have 5 elements") }
+        if (!a.At(2).IsString() || !a.At(3).IsString()) {
+            return f.Fail(Ocpp.RpcError(version), "error code and description must be strings")
+        }
+        f.ErrorCode = a.At(2).AsString()
+        f.ErrorDescription = a.At(3).AsString()
+        if (n == 5 && a.At(4).IsObject()) {
+            f.ErrorDetails = a.At(4)
+        } else {
+            f.ErrorDetails = OcppJson.NewObject()
+        }
+        f.Valid = true
+        return f
+    }
+
+    // ── encoders ──────────────────────────────────────
+    private static string Q(string s) { return "\"" + Json.EscapeString(s) + "\"" }
+
+    public static string EncodeCall(string id, string action, JsonValue payload) {
+        return "[2," + OcppFrame.Q(id) + "," + OcppFrame.Q(action) + "," + OcppFrame.PayloadText(payload) + "]"
+    }
+
+    public static string EncodeSend(string id, string action, JsonValue payload) {
+        return "[6," + OcppFrame.Q(id) + "," + OcppFrame.Q(action) + "," + OcppFrame.PayloadText(payload) + "]"
+    }
+
+    public static string EncodeResult(string id, JsonValue payload) {
+        return "[3," + OcppFrame.Q(id) + "," + OcppFrame.PayloadText(payload) + "]"
+    }
+
+    public static string EncodeError(string id, string code, string description, JsonValue details) {
+        return OcppFrame.EncodeErrorOf(4, id, code, description, details)
+    }
+
+    public static string EncodeResultError(string id, string code, string description, JsonValue details) {
+        return OcppFrame.EncodeErrorOf(5, id, code, description, details)
+    }
+
+    private static string EncodeErrorOf(int t, string id, string code, string description, JsonValue details) {
+        var d: string = description
+        @c { d = (code_string) amocpp_utf8_cut(description, 255); }
+        return "[" + String_FromInt(t) + "," + OcppFrame.Q(id) + "," + OcppFrame.Q(code) + ","
+            + OcppFrame.Q(d) + "," + OcppFrame.PayloadText(details) + "]"
+    }
+
+    private static string PayloadText(JsonValue p) {
+        if (p == null) { return Json.Encode(OcppJson.NewObject()) }
+        return Json.Encode(p)
+    }
+}

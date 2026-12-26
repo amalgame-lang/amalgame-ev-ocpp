@@ -1,0 +1,299 @@
+// Functional tests against tests/csms_server.am, from the station side
+// (StationSim). See tests/run_tests.sh.
+//
+//   client_test <port profile 1> <port profile 2> <port profile 3> <certdir>
+//
+// certdir holds ca.pem and, for profile 3, <id>.pem / <id>.key client
+// certificates (CN = id) and other.pem / other.key (CN = someone else).
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpp
+
+public class Tally {
+    public Pass: int
+    public Fail: int
+    public Tally() {
+        this.Pass = 0
+        this.Fail = 0
+    }
+    public void Check(bool ok, string label) {
+        if (ok) {
+            this.Pass = this.Pass + 1
+            Console.WriteLine("[PASS] " + label)
+        } else {
+            this.Fail = this.Fail + 1
+            Console.WriteLine("[FAIL] " + label)
+        }
+    }
+}
+
+public class Program {
+    // [4, id, code, ...] -> code ("" when the reply is not a CALLERROR)
+    public static string ErrCode(string reply) {
+        let j: JsonValue = OcppJson.Parse(reply)
+        if (j == null || !j.IsArray() || j.At(0).AsInt() != 4) { return "" }
+        return j.At(2).AsString()
+    }
+
+    public static string ErrId(string reply) {
+        let j: JsonValue = OcppJson.Parse(reply)
+        if (j == null || !j.IsArray()) { return "" }
+        return j.At(1).AsString()
+    }
+
+    public static StationSim Open(string id, string version, int port) {
+        let sim = new StationSim(id, version)
+        sim.WithPassword("pw-" + id)
+        if (!sim.Connect("127.0.0.1", port, "/ocpp/")) { return null }
+        return sim
+    }
+
+    public static string Data(StationSim sim, string messageId) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "vendorId", "test")
+        OcppJson.PutStr(p, "messageId", messageId)
+        let r: OcppResult = sim.Call("DataTransfer", p)
+        if (!r.Ok) { return "error " + r.ErrorCode }
+        return OcppJson.Str(r.Payload, "data")
+    }
+
+    // ── handshake, boot, heartbeat, session, commands for one version ──
+    public static void PerVersion(Tally t, string version, int port) {
+        let tag: string = "[" + version + "] "
+        let id: string = "CP-" + String_Replace(version, ".", "")
+        let sim: StationSim = Program.Open(id, version, port)
+        t.Check(sim != null, tag + "handshake with Basic auth")
+        if (sim == null) { return }
+        t.Check(sim.Version == version, tag + "subprotocol ocpp" + version + " negotiated")
+        let boot: OcppResult = sim.Boot()
+        t.Check(boot.Ok && boot.Status() == "Accepted" && OcppJson.Int(boot.Payload, "interval") == 60, tag + "BootNotification accepted, interval 60")
+        let hb: OcppResult = sim.Heartbeat()
+        t.Check(hb.Ok && Ocpp.IsDateTime(OcppJson.Str(hb.Payload, "currentTime")), tag + "Heartbeat returns currentTime")
+        t.Check(sim.ChargingSession("TAG-" + id, 1, 3) == 0, tag + "full charging session")
+        let stats: string = Program.Data(sim, "stats")
+        if (version == "1.6") {
+            t.Check(String_Contains(stats, "status=|Available") && String_Contains(stats, "state=Accepted"), tag + "CSMS saw the boot and the connector status (" + stats + ")")
+        } else {
+            t.Check(String_Contains(stats, "status=Available|") && String_Contains(stats, "state=Accepted"), tag + "CSMS saw the boot and the connector status (" + stats + ")")
+        }
+
+        // commands from the CSMS, sent from another fiber
+        t.Check(Program.Data(sim, "run-commands") == "", tag + "commands requested")
+        sim.Pump(1500)
+        let res: string = Program.Data(sim, "results")
+        var want: string = ""
+        if (version == "1.6") {
+            want = "Reset=Accepted;ChangeAvailability=Accepted;RemoteStart=Accepted;RemoteStop=Accepted;ChangeConfiguration=Accepted;GetConfiguration=120/NoSuchKey;TriggerMessage=Accepted;UnlockConnector=Unlocked;ClearCache=Accepted;BadReset=PropertyConstraintViolation;"
+        } else {
+            want = "Reset=Accepted;ChangeAvailability=Accepted;RemoteStart=Accepted;RemoteStop=Accepted;SetVariables=ok;GetVariables=Accepted/120;TriggerMessage=Accepted;UnlockConnector=Unlocked;ClearCache=Accepted;BadReset=PropertyConstraintViolation;"
+        }
+        t.Check(res == want, tag + "CSMS commands answered: " + res)
+        t.Check(sim.Received.Count() == 9, tag + "station received 9 commands (the invalid one was never sent): " + String_FromInt(sim.Received.Count()))
+
+        // a command sent from inside a handler (same fiber as the reader)
+        t.Check(Program.Data(sim, "inline-reset") == "Reset=Accepted", tag + "command sent from inside a handler")
+
+        // CSMS-side timeout: do not answer the Reset
+        t.Check(Program.Data(sim, "run-timeout") == "", tag + "timeout test requested")
+        let call: string = sim.RawReceive(2000)
+        t.Check(String_Contains(call, "\"Reset\""), tag + "Reset CALL received (left unanswered)")
+        sim.RawReceive(800)
+        t.Check(Program.Data(sim, "results") == "Reset=Timeout;timedout=yes", tag + "CSMS call timed out after 500 ms")
+        // the late answer is ignored by the CSMS
+        sim.SendText(OcppFrame.EncodeResult(Program.ErrId(call), Json.Parse("{\"status\":\"Accepted\"}").Value))
+        t.Check(String_Contains(Program.Data(sim, "stats"), "late=1"), tag + "late CALLRESULT counted, not used")
+
+        // one outstanding CALL per direction
+        t.Check(Program.Data(sim, "run-two") == "", tag + "two concurrent commands requested")
+        let first: string = sim.RawReceive(2000)
+        let none: string = sim.RawReceive(400)
+        t.Check(first != "" && none == "", tag + "second CALL waits while the first is unanswered")
+        sim.SendText(OcppFrame.EncodeResult(Program.ErrId(first), Json.Parse("{\"status\":\"Accepted\"}").Value))
+        let second: string = sim.RawReceive(2000)
+        t.Check(String_Contains(second, "\"ClearCache\"") && Program.ErrId(second) != Program.ErrId(first), tag + "second CALL sent after the first result")
+        sim.SendText(OcppFrame.EncodeResult(Program.ErrId(second), Json.Parse("{\"status\":\"Rejected\"}").Value))
+        sim.RawReceive(300)
+        let two: string = Program.Data(sim, "results")
+        t.Check(String_Contains(two, "=Accepted;") && String_Contains(two, "=Rejected;"), tag + "both results reached their callers: " + two)
+
+        // station-side timeout: the CSMS answers after 1.5 s
+        sim.WithTimeoutMs(500)
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "vendorId", "test")
+        OcppJson.PutStr(p, "messageId", "slow")
+        let slow: OcppResult = sim.Call("DataTransfer", p)
+        t.Check(slow.TimedOut && slow.ErrorCode == "Timeout", tag + "station call timed out after 500 ms")
+        sim.WithTimeoutMs(10000)
+        sim.Pump(1500)
+        t.Check(sim.Rpc.LateResults == 1, tag + "late result dropped by the station")
+
+        sim.Close()
+    }
+
+    // ── malformed frames and validation errors ──
+    public static void Framing(Tally t, string version, int port) {
+        let tag: string = "[" + version + " framing] "
+        let id: string = "CP-F" + String_Replace(version, ".", "")
+        let sim: StationSim = Program.Open(id, version, port)
+        if (sim == null) {
+            t.Check(false, tag + "connect")
+            return
+        }
+        let v16: bool = version == "1.6"
+        var rpc: string = "RpcFrameworkError"
+        var fmt: string = "FormatViolation"
+        var occ: string = "OccurrenceConstraintViolation"
+        var mtype: string = "MessageTypeNotSupported"
+        if (v16) {
+            rpc = "FormationViolation"
+            fmt = "FormationViolation"
+            occ = "OccurenceConstraintViolation"
+            mtype = "FormationViolation"
+        }
+        var r: string = sim.RawExchange("this is not json", 2000)
+        t.Check(Program.ErrCode(r) == rpc && Program.ErrId(r) == "-1", tag + "not JSON -> " + rpc + " id -1: " + r)
+        r = sim.RawExchange("{\"a\":1}", 2000)
+        t.Check(Program.ErrCode(r) == rpc, tag + "not an array -> " + rpc)
+        r = sim.RawExchange("[2,\"f1\"]", 2000)
+        t.Check(Program.ErrCode(r) == rpc && Program.ErrId(r) == "f1", tag + "too short -> " + rpc + " with the id")
+        r = sim.RawExchange("[\"2\",\"f2\",\"Heartbeat\",{}]", 2000)
+        t.Check(Program.ErrCode(r) == rpc, tag + "type not an integer -> " + rpc)
+        r = sim.RawExchange("[2,5,\"Heartbeat\",{}]", 2000)
+        t.Check(Program.ErrCode(r) == rpc && Program.ErrId(r) == "-1", tag + "id not a string -> " + rpc + " id -1")
+        r = sim.RawExchange("[9,\"f3\",\"Heartbeat\",{}]", 2000)
+        t.Check(Program.ErrCode(r) == mtype && Program.ErrId(r) == "f3", tag + "message type 9 -> " + mtype)
+        r = sim.RawExchange("[2,\"f4\",\"Heartbeat\",[]]", 2000)
+        t.Check(Program.ErrCode(r) == fmt, tag + "payload not an object -> " + fmt)
+        r = sim.RawExchange("[2,\"f5\",\"Heartbeat\",{},1]", 2000)
+        t.Check(Program.ErrCode(r) == rpc, tag + "CALL with 5 elements -> " + rpc)
+        r = sim.RawExchange("[2,\"f6\",\"NoSuchAction\",{}]", 2000)
+        t.Check(Program.ErrCode(r) == "NotImplemented" && Program.ErrId(r) == "f6", tag + "unknown action -> NotImplemented")
+        r = sim.RawExchange("[2,\"f7\",\"BootNotification\",{}]", 2000)
+        t.Check(Program.ErrCode(r) == occ, tag + "missing required field -> " + occ)
+        r = sim.RawExchange("[2,\"f8\",\"Heartbeat\",{\"extra\":1}]", 2000)
+        t.Check(Program.ErrCode(r) == fmt, tag + "unknown property -> " + fmt)
+        if (v16) {
+            r = sim.RawExchange("[2,\"f9\",\"StatusNotification\",{\"connectorId\":\"1\",\"errorCode\":\"NoError\",\"status\":\"Available\"}]", 2000)
+            t.Check(Program.ErrCode(r) == "TypeConstraintViolation", tag + "string for an integer -> TypeConstraintViolation")
+            r = sim.RawExchange("[2,\"f10\",\"StatusNotification\",{\"connectorId\":1,\"errorCode\":\"NoError\",\"status\":\"Dancing\"}]", 2000)
+            t.Check(Program.ErrCode(r) == "PropertyConstraintViolation", tag + "value outside the enum -> PropertyConstraintViolation")
+            r = sim.RawExchange("[2,\"f11\",\"Authorize\",{\"idTag\":\"012345678901234567890\"}]", 2000)
+            t.Check(Program.ErrCode(r) == "PropertyConstraintViolation", tag + "idTag over 20 characters -> PropertyConstraintViolation")
+        } else {
+            r = sim.RawExchange("[2,\"f9\",\"StatusNotification\",{\"timestamp\":\"2026-01-01T00:00:00Z\",\"connectorStatus\":\"Available\",\"evseId\":\"1\",\"connectorId\":1}]", 2000)
+            t.Check(Program.ErrCode(r) == "TypeConstraintViolation", tag + "string for an integer -> TypeConstraintViolation")
+            r = sim.RawExchange("[2,\"f10\",\"StatusNotification\",{\"timestamp\":\"2026-01-01T00:00:00Z\",\"connectorStatus\":\"Dancing\",\"evseId\":1,\"connectorId\":1}]", 2000)
+            t.Check(Program.ErrCode(r) == "PropertyConstraintViolation", tag + "value outside the enum -> PropertyConstraintViolation")
+            r = sim.RawExchange("[2,\"f11\",\"StatusNotification\",{\"timestamp\":\"yesterday\",\"connectorStatus\":\"Available\",\"evseId\":1,\"connectorId\":1}]", 2000)
+            t.Check(Program.ErrCode(r) == "PropertyConstraintViolation", tag + "bad date-time -> PropertyConstraintViolation")
+            r = sim.RawExchange("[2,\"0123456789012345678901234567890123456\",\"Heartbeat\",{}]", 2000)
+            t.Check(Program.ErrCode(r) == rpc, tag + "message id over 36 characters -> " + rpc)
+            r = sim.RawExchange("[2,\"f12\",\"SignCertificate\",{\"csr\":\"x\"}]", 2000)
+            t.Check(Program.ErrCode(r) == "NotSupported", tag + "action without handler -> NotSupported")
+        }
+        // results / errors that match no CALL are never answered
+        r = sim.RawExchange("[3,\"nobody\",{}]", 500)
+        t.Check(r == "", tag + "CALLRESULT for an unknown id is ignored")
+        r = sim.RawExchange("[4,\"nobody\",\"GenericError\",\"\",{}]", 500)
+        t.Check(r == "", tag + "CALLERROR for an unknown id is ignored")
+        if (version == "2.1") {
+            r = sim.RawExchange("[6,\"s1\",\"Heartbeat\",{}]", 500)
+            t.Check(r == "", tag + "SEND is not answered")
+            r = sim.RawExchange("[5,\"s2\",\"FormatViolation\",\"bad\",{}]", 500)
+            t.Check(r == "", tag + "CALLRESULTERROR is not answered")
+            t.Check(sim.Rpc.SendUnconfirmed("Heartbeat", OcppJson.NewObject()), tag + "StationSim sends SEND")
+        } else {
+            r = sim.RawExchange("[6,\"s1\",\"Heartbeat\",{}]", 2000)
+            t.Check(Program.ErrCode(r) == mtype, tag + "type 6 (SEND) before 2.1 -> " + mtype)
+        }
+        // the connection survived all of it
+        t.Check(sim.Heartbeat().Ok, tag + "connection still usable")
+        let stats: string = Program.Data(sim, "stats")
+        t.Check(String_Contains(stats, "malformed="), tag + "CSMS counters: " + stats)
+        sim.Close()
+    }
+
+    public static void Main(string[] args) {
+        let t = new Tally()
+        let p1: int = String_ToInt(Args_Get(1))
+        let p2: int = String_ToInt(Args_Get(2))
+        let p3: int = String_ToInt(Args_Get(3))
+        let certs: string = Args_Get(4)
+
+        Program.PerVersion(t, "1.6", p1)
+        Program.PerVersion(t, "2.0.1", p1)
+        Program.PerVersion(t, "2.1", p1)
+        Program.Framing(t, "1.6", p1)
+        Program.Framing(t, "2.0.1", p1)
+        Program.Framing(t, "2.1", p1)
+
+        // ── negotiation ──
+        let pref = new StationSim("CP-PREF", "1.6")
+        pref.WithPassword("pw-CP-PREF").WithProtocols("ocpp1.6,ocpp2.0.1")
+        t.Check(pref.Connect("127.0.0.1", p1, "/ocpp/") && pref.Version == "2.0.1", "server preference: offered 1.6 and 2.0.1 -> 2.0.1")
+        pref.Close()
+        let bad = new StationSim("CP-BAD", "1.6")
+        bad.WithPassword("pw-CP-BAD").WithProtocols("ocpp9.9")
+        t.Check(!bad.Connect("127.0.0.1", p1, "/ocpp/") && bad.LastStatus == 400, "no common subprotocol -> 400 (" + String_FromInt(bad.LastStatus) + ")")
+        let none = new StationSim("CP-NONE", "1.6")
+        none.WithPassword("pw-CP-NONE").WithProtocols("")
+        t.Check(!none.Connect("127.0.0.1", p1, "/ocpp/") && none.LastStatus == 400, "no subprotocol offered -> 400")
+
+        // ── authentication (profile 1) ──
+        let wrong = new StationSim("CP-AUTH", "2.0.1")
+        wrong.WithPassword("nope")
+        t.Check(!wrong.Connect("127.0.0.1", p1, "/ocpp/") && wrong.LastStatus == 401, "wrong password -> 401")
+        let anon = new StationSim("CP-AUTH", "2.0.1")
+        t.Check(!anon.Connect("127.0.0.1", p1, "/ocpp/") && anon.LastStatus == 401, "no credentials -> 401")
+        let unknown = new StationSim("UNKNOWN-1", "2.0.1")
+        unknown.WithPassword("pw-UNKNOWN-1")
+        t.Check(!unknown.Connect("127.0.0.1", p1, "/ocpp/") && unknown.LastStatus == 404, "unknown station -> 404")
+        let path = new StationSim("CP-PATH", "2.0.1")
+        path.WithPassword("pw-CP-PATH")
+        t.Check(!path.Connect("127.0.0.1", p1, "/other/") && path.LastStatus == 404, "wrong path -> 404")
+
+        // ── a station that boots Pending ──
+        let pend: StationSim = Program.Open("PENDING-1", "2.0.1", p1)
+        t.Check(pend != null && pend.Boot().Status() == "Pending", "BootNotification answered Pending by a handler")
+        if (pend != null) { pend.Close() }
+
+        // ── reconnect replaces the old connection ──
+        let a1: StationSim = Program.Open("CP-RE", "2.0.1", p1)
+        let a2: StationSim = Program.Open("CP-RE", "2.0.1", p1)
+        t.Check(a1 != null && a2 != null, "same station connects twice")
+        if (a1 != null && a2 != null) {
+            a1.RawReceive(1000)
+            t.Check(!a1.IsConnected(), "the first connection was closed")
+            t.Check(a2.Heartbeat().Ok, "the new connection works")
+            a2.Close()
+        }
+
+        // ── security profile 2: TLS + Basic ──
+        let s2 = new StationSim("CP-TLS2", "2.0.1")
+        s2.WithPassword("pw-CP-TLS2").WithTls(certs + "/ca.pem", "", "")
+        t.Check(s2.Connect("localhost", p2, "/ocpp/") && s2.Boot().Ok, "profile 2: wss + Basic auth, boot accepted")
+        s2.Close()
+        let s2b = new StationSim("CP-TLS2", "2.0.1")
+        s2b.WithPassword("bad").WithTls(certs + "/ca.pem", "", "")
+        t.Check(!s2b.Connect("localhost", p2, "/ocpp/") && s2b.LastStatus == 401, "profile 2: wrong password -> 401")
+        let s2c = new StationSim("CP-TLS2", "2.0.1")
+        s2c.WithPassword("pw-CP-TLS2")
+        t.Check(!s2c.Connect("127.0.0.1", p2, "/ocpp/"), "profile 2: plain ws:// on the TLS port fails")
+
+        // ── security profile 3: client certificates ──
+        let s3 = new StationSim("CP-TLS3", "1.6")
+        s3.WithTls(certs + "/ca.pem", certs + "/CP-TLS3.pem", certs + "/CP-TLS3.key")
+        t.Check(s3.Connect("localhost", p3, "/ocpp/") && s3.Boot().Ok, "profile 3: client certificate CN = station id, boot accepted")
+        s3.Close()
+        let s3b = new StationSim("CP-TLS3", "1.6")
+        s3b.WithTls(certs + "/ca.pem", certs + "/other.pem", certs + "/other.key")
+        t.Check(!s3b.Connect("localhost", p3, "/ocpp/") && s3b.LastStatus == 403, "profile 3: certificate of another station -> 403")
+        let s3c = new StationSim("CP-TLS3", "1.6")
+        s3c.WithTls(certs + "/ca.pem", "", "")
+        t.Check(!s3c.Connect("localhost", p3, "/ocpp/") && s3c.LastStatus == 0, "profile 3: no client certificate -> TLS handshake refused")
+
+        Console.WriteLine("client_test: " + String_FromInt(t.Pass) + " passed, " + String_FromInt(t.Fail) + " failed")
+    }
+}

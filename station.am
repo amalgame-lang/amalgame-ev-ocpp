@@ -1,0 +1,251 @@
+// amalgame-ev-ocpp — Station: one charging station connected to the CSMS.
+//
+// Created by Csms for each accepted WebSocket session; lives as long as
+// the connection. The session's fiber reads and dispatches messages;
+// commands (Reset, RemoteStart, ...) can be sent from any fiber of the
+// same scheduler, including from inside a handler of this station.
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Async
+
+public class Station {
+    public Id:            string
+    public Version:       string        // "1.6", "2.0.1", "2.1"
+    public Protocol:      string        // "ocpp1.6", ...
+    public State:         string        // Connected, Accepted, Pending, Rejected, Closed
+    public Session:       AmalgameWsSession
+    public Rpc:           OcppRpc
+    public ReaderFiber:   int
+    public RemoteAddr:    string
+    public CertCommonName: string       // security profile 3
+    public ConnectedAt:   string
+    public BootInfo:      JsonValue     // last BootNotification payload
+    public Attributes:    Map<string, string>
+    public TimeoutMs:     int           // default for commands
+    private RemoteStartSeq: int
+
+    public Station(string id, string version) {
+        this.Id = id
+        this.Version = version
+        this.Protocol = Ocpp.ProtocolOf(version)
+        this.State = "Connected"
+        this.Session = null
+        this.Rpc = new OcppRpc(version)
+        this.Rpc.StationId = id
+        this.Rpc.Station = this
+        this.ReaderFiber = -1
+        this.RemoteAddr = ""
+        this.CertCommonName = ""
+        this.ConnectedAt = Ocpp.Now()
+        this.BootInfo = null
+        this.Attributes = new Map<string, string>()
+        this.TimeoutMs = 30000
+        this.RemoteStartSeq = 0
+    }
+
+    // Wire the RPC layer to a server session (called by Csms).
+    public void Attach(AmalgameWsSession s) {
+        this.Session = s
+        this.ReaderFiber = Async.FiberCurrentId()
+        this.RemoteAddr = WsSession.RemoteAddr(s)
+        this.CertCommonName = WsSession.PeerCertCommonName(s)
+        let me = this
+        let send: Closure<string, bool> = text => me.SendText(text)
+        let wait: Closure<int, bool> = ms => me.Wait(ms)
+        this.Rpc.SendFn = send
+        this.Rpc.WaitFn = wait
+    }
+
+    public bool SendText(string text) {
+        if (this.Session == null || this.State == "Closed") { return false }
+        return WsSession.SendText(this.Session, text)
+    }
+
+    // Progress for at most ms: the reader fiber reads one message, any
+    // other fiber sleeps a little while the reader works.
+    public bool Wait(int ms) {
+        if (this.Session == null || this.State == "Closed") { return false }
+        if (WsSession.IsClosed(this.Session)) { return false }
+        if (Async.FiberCurrentId() == this.ReaderFiber) {
+            return this.ReadOne(ms)
+        }
+        WsSession.Sleep(this.Session, OcppRpc.Min(ms, 2))
+        return !WsSession.IsClosed(this.Session)
+    }
+
+    // Read and handle one message (reader fiber only). False once the
+    // connection is closed.
+    public bool ReadOne(int ms) {
+        let text: string = WsSession.ReceiveText(this.Session, ms)
+        if (WsSession.TimedOut(this.Session)) { return true }
+        if (WsSession.LastStatus(this.Session) != 0) {
+            this.State = "Closed"
+            this.Rpc.Closed = true
+            return false
+        }
+        this.Rpc.HandleText(text)
+        return true
+    }
+
+    public bool IsConnected() { return this.State != "Closed" }
+
+    public void Close(int code, string reason) {
+        if (this.Session != null) { WsSession.Close(this.Session, code, reason) }
+    }
+
+    public string Attribute(string k) {
+        if (this.Attributes.Has(k)) { return this.Attributes.Get(k) }
+        return ""
+    }
+
+    public void SetAttribute(string k, string v) { this.Attributes.Set(k, v) }
+
+    // Last StatusNotification of a connector (1.6: evse is 0) — "" if none.
+    public string ConnectorStatus(int evse, int connector) {
+        return this.Attribute("status/" + String_FromInt(evse) + "/" + String_FromInt(connector))
+    }
+
+    public int MessagesReceived() { return WsSession.ReceivedMessages(this.Session) }
+
+    // ── commands ──────────────────────────────────────
+    // Each returns the OcppResult; result.Status() reads payload.status.
+    // The payload matches the version of the station.
+
+    public OcppResult Call(string action, JsonValue payload) {
+        return this.Rpc.Call(action, payload, this.TimeoutMs)
+    }
+
+    public OcppResult CallWithTimeout(string action, JsonValue payload, int timeoutMs) {
+        return this.Rpc.Call(action, payload, timeoutMs)
+    }
+
+    // 1.6: "Hard" / "Soft"; 2.x: "Immediate" / "OnIdle".
+    public OcppResult Reset(string kind) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "type", kind)
+        return this.Call("Reset", p)
+    }
+
+    // evse 0 = the whole station (1.6: connector 0).
+    public OcppResult ChangeAvailability(int evse, bool operative) {
+        let p = OcppJson.NewObject()
+        if (this.Version == "1.6") {
+            OcppJson.PutInt(p, "connectorId", evse)
+            if (operative) { OcppJson.PutStr(p, "type", "Operative") } else { OcppJson.PutStr(p, "type", "Inoperative") }
+        } else {
+            if (operative) { OcppJson.PutStr(p, "operationalStatus", "Operative") } else { OcppJson.PutStr(p, "operationalStatus", "Inoperative") }
+            if (evse > 0) { OcppJson.Put(p, "evse", OcppJson.Obj1("id", Json.OfInt(evse))) }
+        }
+        return this.Call("ChangeAvailability", p)
+    }
+
+    // 1.6 RemoteStartTransaction / 2.x RequestStartTransaction.
+    // evse 0 = let the station choose.
+    public OcppResult RemoteStart(string idTag, int evse) {
+        let p = OcppJson.NewObject()
+        if (this.Version == "1.6") {
+            if (evse > 0) { OcppJson.PutInt(p, "connectorId", evse) }
+            OcppJson.PutStr(p, "idTag", idTag)
+            return this.Call("RemoteStartTransaction", p)
+        }
+        this.RemoteStartSeq = this.RemoteStartSeq + 1
+        let tok = OcppJson.NewObject()
+        OcppJson.PutStr(tok, "idToken", idTag)
+        OcppJson.PutStr(tok, "type", "Central")
+        if (evse > 0) { OcppJson.PutInt(p, "evseId", evse) }
+        OcppJson.Put(p, "idToken", tok)
+        OcppJson.PutInt(p, "remoteStartId", this.RemoteStartSeq)
+        return this.Call("RequestStartTransaction", p)
+    }
+
+    // 1.6 RemoteStopTransaction (numeric id) / 2.x RequestStopTransaction.
+    public OcppResult RemoteStop(string transactionId) {
+        let p = OcppJson.NewObject()
+        if (this.Version == "1.6") {
+            OcppJson.PutInt(p, "transactionId", String_ToInt(transactionId))
+            return this.Call("RemoteStopTransaction", p)
+        }
+        OcppJson.PutStr(p, "transactionId", transactionId)
+        return this.Call("RequestStopTransaction", p)
+    }
+
+    // 1.6 GetConfiguration; keys comma-separated, "" = all.
+    public OcppResult GetConfiguration(string keys) {
+        let p = OcppJson.NewObject()
+        if (keys != "") {
+            let parts: List<string> = String_Split(keys, ",")
+            let n: int = parts.Count()
+            for i in 0..n { OcppJson.AddStr(p, "key", String_Trim(parts.Get(i))) }
+        }
+        return this.Call("GetConfiguration", p)
+    }
+
+    // 1.6 ChangeConfiguration.
+    public OcppResult ChangeConfiguration(string key, string value) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "key", key)
+        OcppJson.PutStr(p, "value", value)
+        return this.Call("ChangeConfiguration", p)
+    }
+
+    // 2.x GetVariables for one component / variable (attribute Actual).
+    // The value is result.Payload.getVariableResult[0].attributeValue.
+    public OcppResult GetVariable(string component, string variable) {
+        let item = OcppJson.NewObject()
+        OcppJson.Put(item, "component", OcppJson.Obj1("name", Json.OfString(component)))
+        OcppJson.Put(item, "variable", OcppJson.Obj1("name", Json.OfString(variable)))
+        let p = OcppJson.NewObject()
+        OcppJson.Add(p, "getVariableData", item)
+        return this.Call("GetVariables", p)
+    }
+
+    // 2.x SetVariables for one component / variable.
+    public OcppResult SetVariable(string component, string variable, string value) {
+        let item = OcppJson.NewObject()
+        OcppJson.PutStr(item, "attributeValue", value)
+        OcppJson.Put(item, "component", OcppJson.Obj1("name", Json.OfString(component)))
+        OcppJson.Put(item, "variable", OcppJson.Obj1("name", Json.OfString(variable)))
+        let p = OcppJson.NewObject()
+        OcppJson.Add(p, "setVariableData", item)
+        return this.Call("SetVariables", p)
+    }
+
+    // TriggerMessage; evse 0 = none given.
+    public OcppResult TriggerMessage(string message, int evse) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "requestedMessage", message)
+        if (evse > 0) {
+            if (this.Version == "1.6") {
+                OcppJson.PutInt(p, "connectorId", evse)
+            } else {
+                OcppJson.Put(p, "evse", OcppJson.Obj1("id", Json.OfInt(evse)))
+            }
+        }
+        return this.Call("TriggerMessage", p)
+    }
+
+    // 1.6: UnlockConnector(connectorId); 2.x: evseId + connectorId.
+    public OcppResult UnlockConnector(int evse, int connector) {
+        let p = OcppJson.NewObject()
+        if (this.Version == "1.6") {
+            OcppJson.PutInt(p, "connectorId", connector)
+        } else {
+            OcppJson.PutInt(p, "evseId", evse)
+            OcppJson.PutInt(p, "connectorId", connector)
+        }
+        return this.Call("UnlockConnector", p)
+    }
+
+    public OcppResult ClearCache() { return this.Call("ClearCache", OcppJson.NewObject()) }
+
+    public OcppResult DataTransfer(string vendorId, string messageId, string data) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "vendorId", vendorId)
+        if (messageId != "") { OcppJson.PutStr(p, "messageId", messageId) }
+        if (data != "") { OcppJson.PutStr(p, "data", data) }
+        return this.Call("DataTransfer", p)
+    }
+}

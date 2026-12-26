@@ -1,0 +1,39 @@
+// The CSMS of the README (examples/minimal), built by the tests.
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpp
+
+namespace App
+
+public class Program {
+    public static void Main(string[] args) {
+        let csms: Csms = Csms.New(9000)
+            .WithProtocols("ocpp2.1,ocpp2.0.1,ocpp1.6")    // preference order
+            .WithSecurityProfile(1)                          // ws:// + Basic auth
+            .WithHeartbeatInterval(300)
+        csms.WithPasswordCheck((id: string, pw: string) => pw == Env_Get("OCPP_PW_" + id))
+
+        // Keep the default answer (Accepted, currentTime, interval) and log.
+        csms.On("BootNotification", (req: OcppRequest) => {
+            Console.WriteLine(req.StationId + " booted with OCPP " + req.Version)
+            return csms.DefaultResponse(req)
+        })
+
+        // Typed access to a 2.x payload.
+        csms.On("TransactionEvent", (req: OcppRequest) => {
+            let ev: V201TransactionEventRequest = V201TransactionEventRequest.Of(req.Payload)
+            Console.WriteLine(ev.EventType() + " " + ev.TransactionInfo().TransactionId())
+            return csms.DefaultResponse(req)
+        })
+
+        // Commands can be sent from any fiber, or from a handler.
+        csms.WithOnConnect((st: Station) => {
+            if (st.Version != "1.6") {
+                let r: OcppResult = st.GetVariable("OCPPCommCtrlr", "HeartbeatInterval")
+                Console.WriteLine(st.Id + ": " + r.ToJson())
+            }
+            return 0
+        })
+
+        csms.Serve()      // until SIGTERM / Http1.RequestShutdown()
+    }
+}

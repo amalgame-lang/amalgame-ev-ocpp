@@ -1,0 +1,36 @@
+// Simulated charging station for the example CSMS.
+//
+//   station <host> <port> <station id> <1.6|2.0.1|2.1> <password> [seconds]
+//
+// Boots, runs one charging session, then answers CSMS commands for
+// `seconds` (default 30), sending a heartbeat every 10 s.
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpp
+
+public class Program {
+    public static void Main(string[] args) {
+        let sim = new StationSim(Args_Get(3), Args_Get(4))
+        sim.WithPassword(Args_Get(5))
+        if (!sim.Connect(Args_Get(1), String_ToInt(Args_Get(2)), "/ocpp/")) {
+            Console.WriteLine("refused, HTTP status " + String_FromInt(sim.LastStatus))
+            return
+        }
+        Console.WriteLine(sim.Id + ": connected with OCPP " + sim.Version)
+        Console.WriteLine("boot: " + sim.Boot().ToJson())
+        let step: int = sim.ChargingSession("TAG-" + sim.Id, 1, 3)
+        Console.WriteLine("charging session: " + String_FromInt(step) + " (0 = complete)")
+        var seconds: int = 30
+        if (Args_Count() > 6) { seconds = String_ToInt(Args_Get(6)) }
+        var left: int = seconds
+        while (left > 0 && sim.IsConnected()) {
+            sim.Pump(OcppRpc.Min(left, 10) * 1000)
+            left = left - 10
+            if (left > 0) { sim.Heartbeat() }
+        }
+        Console.WriteLine("commands received: " + String_Join(sim.Received, ","))
+        sim.Close()
+    }
+}

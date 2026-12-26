@@ -1,0 +1,328 @@
+// amalgame-ev-ocpp — Csms: the central system the charging stations
+// connect to.
+//
+//   let csms = Csms.New(9000)
+//       .WithProtocols("ocpp2.1,ocpp2.0.1,ocpp1.6")   // server preference
+//       .WithSecurityProfile(1)
+//       .WithPasswordCheck((id: string, pw: string) => pw == Env_Get("OCPP_PW_" + id))
+//   csms.On("BootNotification", (req: OcppRequest) => {
+//       Console.WriteLine(req.StationId + " booted")
+//       return csms.DefaultResponse(req)
+//   })
+//   csms.Serve()                // blocks; one fiber per station (Linux)
+//
+// Stations connect to ws[s]://host:port/<path prefix><station id>.
+// Security profiles (OCPP 2.0.1 part 2 A00 / 1.6 security whitepaper):
+//   0  no authentication (tests, closed networks)
+//   1  ws://, HTTP Basic: user = station id, password checked
+//   2  wss:// (server certificate) + HTTP Basic
+//   3  wss:// with a client certificate signed by the CA given; its
+//      common name must be the station id (WithCnCheck(false) to skip)
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Async
+
+public class Csms {
+    public Port:              int
+    public PathPrefix:        string
+    public Protocols:         string
+    public DefaultProtocol:   string      // used when a station offers none ("" = refuse)
+    public SecurityProfile:   int
+    public CertFile:          string
+    public KeyFile:           string
+    public CaFile:            string
+    public CnCheck:           bool
+    public PasswordCheck:     Closure<string, string, bool>
+    public StationCheck:      Closure<string, bool>
+    public OnConnect:         Closure<Station, int>
+    public OnDisconnect:      Closure<Station, int>
+    public LogFn:             Closure<string, int>
+    public Handlers:          Map<string, Closure<OcppRequest, JsonValue>>
+    public Stations:          Map<string, Station>
+    public HeartbeatInterval: int
+    public AuthorizeStatus:   string      // default answer to Authorize / transactions
+    public IdleTimeoutMs:     int         // close a silent station (0 = never)
+    public MaxConnections:    int
+    public Validate:          bool
+    public Quiet:             bool
+    public NextTransactionId: int
+    public Accepted:          int         // counters
+    public Refused:           int
+
+    public Csms(int port) {
+        this.Port = port
+        this.PathPrefix = "/ocpp/"
+        this.Protocols = "ocpp2.1,ocpp2.0.1,ocpp1.6"
+        this.DefaultProtocol = ""
+        this.SecurityProfile = 0
+        this.CertFile = ""
+        this.KeyFile = ""
+        this.CaFile = ""
+        this.CnCheck = true
+        this.PasswordCheck = null
+        this.StationCheck = null
+        this.OnConnect = null
+        this.OnDisconnect = null
+        this.LogFn = null
+        this.Handlers = new Map<string, Closure<OcppRequest, JsonValue>>()
+        this.Stations = new Map<string, Station>()
+        this.HeartbeatInterval = 300
+        this.AuthorizeStatus = "Accepted"
+        this.IdleTimeoutMs = 0
+        this.MaxConnections = 0
+        this.Validate = true
+        this.Quiet = true
+        this.NextTransactionId = 1
+        this.Accepted = 0
+        this.Refused = 0
+    }
+
+    public static Csms New(int port) { return new Csms(port) }
+
+    // ── configuration ─────────────────────────────────
+    public Csms WithPath(string prefix)            { this.PathPrefix = prefix; return this }
+    public Csms WithProtocols(string csv)          { this.Protocols = csv; return this }
+    public Csms WithDefaultProtocol(string p)      { this.DefaultProtocol = p; return this }
+    public Csms WithSecurityProfile(int n)         { this.SecurityProfile = n; return this }
+    public Csms WithTls(string cert, string key)   { this.CertFile = cert; this.KeyFile = key; return this }
+    public Csms WithClientCa(string ca)            { this.CaFile = ca; return this }
+    public Csms WithCnCheck(bool on)               { this.CnCheck = on; return this }
+    public Csms WithPasswordCheck(Closure<string, string, bool> f) { this.PasswordCheck = f; return this }
+    public Csms WithStationCheck(Closure<string, bool> f) { this.StationCheck = f; return this }
+    public Csms WithHeartbeatInterval(int s)       { this.HeartbeatInterval = s; return this }
+    public Csms WithAuthorizeStatus(string s)      { this.AuthorizeStatus = s; return this }
+    public Csms WithIdleTimeoutMs(int ms)          { this.IdleTimeoutMs = ms; return this }
+    public Csms WithMaxConnections(int n)          { this.MaxConnections = n; return this }
+    public Csms WithValidation(bool on)            { this.Validate = on; return this }
+    public Csms WithLog(Closure<string, int> f)    { this.LogFn = f; this.Quiet = false; return this }
+    public Csms WithOnConnect(Closure<Station, int> f)    { this.OnConnect = f; return this }
+    public Csms WithOnDisconnect(Closure<Station, int> f) { this.OnDisconnect = f; return this }
+
+    // Handler for an action the stations send (all versions; check
+    // req.Version when payloads differ). Return the response payload,
+    // or req.Error(code, text).
+    public Csms On(string action, Closure<OcppRequest, JsonValue> h) {
+        this.Handlers.Set(action, h)
+        return this
+    }
+
+    public void Log(string msg) {
+        if (this.LogFn != null) {
+            let f: Closure<string, int> = this.LogFn
+            f(msg)
+        }
+    }
+
+    // ── stations ──────────────────────────────────────
+    public Station Find(string id) {
+        if (this.Stations.Has(id)) { return this.Stations.Get(id) }
+        return null
+    }
+
+    public int Count() { return this.Stations.Size() }
+
+    public List<string> StationIds() { return this.Stations.Keys() }
+
+    // ── serving ───────────────────────────────────────
+    public AmalgameWsOptions Options() {
+        let me = this
+        let opts = WsOptions.New(this.Port)
+        WsOptions.WithProtocols(opts, this.Protocols)
+        WsOptions.WithRequireProtocol(opts, this.DefaultProtocol == "")
+        WsOptions.WithQuiet(opts, this.Quiet)
+        if (this.MaxConnections > 0) { WsOptions.WithMaxConnections(opts, this.MaxConnections) }
+        if (this.SecurityProfile >= 2) {
+            WsOptions.WithTls(opts, this.CertFile, this.KeyFile)
+            WsOptions.WithTlsMinVersion(opts, 12)
+        }
+        if (this.SecurityProfile == 3) {
+            WsOptions.WithClientCa(opts, this.CaFile, 2)
+        }
+        let acceptor = (h: AmalgameWsHandshake) => {
+            return me.Accept(h)
+        }
+        WsOptions.WithAcceptor(opts, acceptor)
+        return opts
+    }
+
+    // Decide on an upgrade request: 0 = accept, else the HTTP status.
+    public int Accept(AmalgameWsHandshake h) {
+        let path: string = WsHandshake.Path(h)
+        if (!String_StartsWith(path, this.PathPrefix)) { return this.Refuse(404, "path " + path) }
+        let id: string = WsHandshake.LastPathSegment(h)
+        if (id == "" || String_Length(id) > 64 || String_Length(path) != String_Length(this.PathPrefix) + String_Length(id)) {
+            return this.Refuse(404, "no station id in " + path)
+        }
+        if (this.StationCheck != null) {
+            let sc: Closure<string, bool> = this.StationCheck
+            if (!sc(id)) { return this.Refuse(404, "unknown station " + id) }
+        }
+        if (this.SecurityProfile == 1 || this.SecurityProfile == 2) {
+            let user: string = WsHandshake.BasicUser(h)
+            let pw: string = WsHandshake.BasicPassword(h)
+            if (user != id || this.PasswordCheck == null) { return this.Refuse(401, id + ": no or wrong Basic user") }
+            let pc: Closure<string, string, bool> = this.PasswordCheck
+            if (!pc(id, pw)) { return this.Refuse(401, id + ": wrong password") }
+        }
+        if (this.SecurityProfile == 3) {
+            if (!WsHandshake.PeerCertVerified(h)) { return this.Refuse(401, id + ": no client certificate") }
+            if (this.CnCheck && WsHandshake.PeerCertCommonName(h) != id) {
+                return this.Refuse(403, id + ": certificate is for " + WsHandshake.PeerCertCommonName(h))
+            }
+        }
+        return 0
+    }
+
+    private int Refuse(int status, string why) {
+        this.Refused = this.Refused + 1
+        this.Log("refused (" + String_FromInt(status) + "): " + why)
+        return status
+    }
+
+    // Serve until Http1.RequestShutdown(); one fiber per station.
+    public int Serve() {
+        let me = this
+        let handler = (s: AmalgameWsSession) => {
+            me.RunStation(s)
+            return 0
+        }
+        return WsSessions.ServeAsync(this.Options(), handler)
+    }
+
+    // Start serving inside the current scheduler (with other fibers,
+    // an HTTP API from Http1.SpawnAsync ...), then run Async.SchedulerRun().
+    public int Spawn() {
+        let me = this
+        let handler = (s: AmalgameWsSession) => {
+            me.RunStation(s)
+            return 0
+        }
+        return WsSessions.SpawnAsync(this.Options(), handler)
+    }
+
+    // The life of one connection (its own fiber).
+    public void RunStation(AmalgameWsSession s) {
+        let h: AmalgameWsHandshake = WsSession.Handshake(s)
+        let id: string = WsHandshake.LastPathSegment(h)
+        var version: string = Ocpp.VersionOf(WsSession.Subprotocol(s))
+        if (version == "") { version = Ocpp.VersionOf(this.DefaultProtocol) }
+        if (version == "") {
+            WsSession.Close(s, 1002, "no OCPP subprotocol")
+            return
+        }
+        let st = new Station(id, version)
+        st.Attach(s)
+        st.Rpc.Validate = this.Validate
+        st.Rpc.Handlers = this.Handlers
+        st.Rpc.LogFn = this.LogFn
+        let me = this
+        let fb: Closure<OcppRequest, JsonValue> = req => me.DefaultResponse(req)
+        st.Rpc.Fallback = fb
+        // a station that reconnects replaces its previous connection
+        let old: Station = this.Find(id)
+        if (old != null) {
+            this.Log(id + ": new connection replaces the previous one")
+            old.Close(1000, "replaced by a new connection")
+        }
+        this.Stations.Set(id, st)
+        this.Accepted = this.Accepted + 1
+        this.Log(id + ": connected (" + st.Protocol + ", " + st.RemoteAddr + ")")
+        if (this.OnConnect != null) {
+            let oc: Closure<Station, int> = this.OnConnect
+            oc(st)
+        }
+        var tick: int = 60000
+        if (this.IdleTimeoutMs > 0) { tick = OcppRpc.Min(tick, this.IdleTimeoutMs) }
+        while (st.IsConnected()) {
+            if (!st.ReadOne(tick)) { break }
+            if (this.IdleTimeoutMs > 0 && WsSession.MillisSinceLastReceive(s) > this.IdleTimeoutMs) {
+                this.Log(id + ": idle, closing")
+                st.Close(1000, "idle")
+                break
+            }
+        }
+        st.State = "Closed"
+        st.Rpc.Closed = true
+        let cur: Station = this.Find(id)
+        if (cur == st) { this.Stations.Remove(id) }
+        this.Log(id + ": disconnected")
+        if (this.OnDisconnect != null) {
+            let od: Closure<Station, int> = this.OnDisconnect
+            od(st)
+        }
+    }
+
+    // ── default answers ───────────────────────────────
+    // What the CSMS answers when no handler is registered for an
+    // action: accept the boot (interval = HeartbeatInterval), give the
+    // time to heartbeats, AuthorizeStatus to Authorize and transactions,
+    // record StatusNotification, number 1.6 transactions; an empty
+    // answer for notifications whose response has no required field;
+    // NotSupported otherwise. Handlers can call it to keep the default.
+    public JsonValue DefaultResponse(OcppRequest req) {
+        let a: string = req.Action
+        let v16: bool = req.Version == "1.6"
+        let st: Station = req.Station
+        let p = OcppJson.NewObject()
+        if (a == "BootNotification") {
+            OcppJson.PutStr(p, "currentTime", Ocpp.Now())
+            OcppJson.PutInt(p, "interval", this.HeartbeatInterval)
+            OcppJson.PutStr(p, "status", "Accepted")
+            if (st != null) {
+                st.State = "Accepted"
+                st.BootInfo = req.Payload
+            }
+            return p
+        }
+        if (a == "Heartbeat") {
+            OcppJson.PutStr(p, "currentTime", Ocpp.Now())
+            return p
+        }
+        if (a == "Authorize") {
+            if (v16) {
+                OcppJson.Put(p, "idTagInfo", OcppJson.Obj1("status", Json.OfString(this.AuthorizeStatus)))
+            } else {
+                OcppJson.Put(p, "idTokenInfo", OcppJson.Obj1("status", Json.OfString(this.AuthorizeStatus)))
+            }
+            return p
+        }
+        if (a == "StartTransaction") {          // 1.6
+            OcppJson.Put(p, "idTagInfo", OcppJson.Obj1("status", Json.OfString(this.AuthorizeStatus)))
+            OcppJson.PutInt(p, "transactionId", this.NextTransactionId)
+            this.NextTransactionId = this.NextTransactionId + 1
+            return p
+        }
+        if (a == "StopTransaction") {           // 1.6
+            if (req.Payload.Has("idTag")) {
+                OcppJson.Put(p, "idTagInfo", OcppJson.Obj1("status", Json.OfString(this.AuthorizeStatus)))
+            }
+            return p
+        }
+        if (a == "TransactionEvent") {          // 2.x
+            if (req.Payload.Has("idToken")) {
+                OcppJson.Put(p, "idTokenInfo", OcppJson.Obj1("status", Json.OfString(this.AuthorizeStatus)))
+            }
+            return p
+        }
+        if (a == "StatusNotification" && st != null) {
+            if (v16) {
+                st.SetAttribute("status/0/" + String_FromInt(OcppJson.Int(req.Payload, "connectorId")), OcppJson.Str(req.Payload, "status"))
+            } else {
+                st.SetAttribute("status/" + String_FromInt(OcppJson.Int(req.Payload, "evseId")) + "/"
+                    + String_FromInt(OcppJson.Int(req.Payload, "connectorId")), OcppJson.Str(req.Payload, "connectorStatus"))
+            }
+            return p
+        }
+        if (a == "DataTransfer") {
+            OcppJson.PutStr(p, "status", "UnknownVendorId")
+            return p
+        }
+        // notifications: an empty answer when the schema allows it
+        let chk: OcppCheck = OcppValidator.Check(req.Version, a + "Response", p)
+        if (chk.Ok) { return p }
+        return req.Error(Ocpp.NotSupported(), a + " is not supported by this CSMS")
+    }
+}

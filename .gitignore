@@ -1,0 +1,4 @@
+schemas-src/
+build/
+*.o
+*.a

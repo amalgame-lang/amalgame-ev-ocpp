@@ -1,0 +1,165 @@
+// Test CSMS driven by tests/client_test.am (see tests/run_tests.sh).
+//
+//   csms_server <port> <security profile 0..3> [cert key ca]
+//
+// Passwords are "pw-<station id>"; ids starting with UNKNOWN are refused.
+// DataTransfer with vendorId "test" drives the CSMS side of the tests:
+//   run-commands   a fiber sends the version's commands to this station,
+//                  results kept for "results"
+//   inline-reset   Reset sent from inside this handler (same fiber)
+//   run-timeout    a fiber sends Reset with a 500 ms timeout
+//   run-two        two fibers each send a command at the same time
+//   slow           answer after 1500 ms
+//   results        data = the results so far
+//   stats          data = malformed/late/sent counters of this station
+//   stop           shut the server down
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Async
+import Amalgame.Ev.Ocpp
+
+public class Program {
+    public static string Line(string name, OcppResult r) {
+        if (r.Ok) {
+            var s: string = r.Status()
+            if (s == "") { s = "ok" }
+            return name + "=" + s
+        }
+        return name + "=" + r.ErrorCode
+    }
+
+    public static void RunCommands(Station st) {
+        var out: string = ""
+        let v16: bool = st.Version == "1.6"
+        if (v16) {
+            out = out + Program.Line("Reset", st.Reset("Soft")) + ";"
+        } else {
+            out = out + Program.Line("Reset", st.Reset("OnIdle")) + ";"
+        }
+        out = out + Program.Line("ChangeAvailability", st.ChangeAvailability(1, false)) + ";"
+        out = out + Program.Line("RemoteStart", st.RemoteStart("TAG-R", 1)) + ";"
+        out = out + Program.Line("RemoteStop", st.RemoteStop("42")) + ";"
+        if (v16) {
+            out = out + Program.Line("ChangeConfiguration", st.ChangeConfiguration("HeartbeatInterval", "120")) + ";"
+            let g: OcppResult = st.GetConfiguration("HeartbeatInterval,NoSuchKey")
+            let cv: V16GetConfigurationResponse = V16GetConfigurationResponse.Of(g.Payload)
+            var val: string = ""
+            if (cv.ConfigurationKeyCount() > 0) { val = cv.ConfigurationKeyAt(0).Value() }
+            out = out + "GetConfiguration=" + val + "/" + cv.UnknownKeyAt(0) + ";"
+        } else {
+            out = out + Program.Line("SetVariables", st.SetVariable("OCPPCommCtrlr", "HeartbeatInterval", "120")) + ";"
+            let g2: OcppResult = st.GetVariable("OCPPCommCtrlr", "HeartbeatInterval")
+            let gv: V201GetVariablesResponse = V201GetVariablesResponse.Of(g2.Payload)
+            var st2: string = ""
+            if (gv.GetVariableResultCount() > 0) {
+                st2 = gv.GetVariableResultAt(0).AttributeStatus() + "/" + gv.GetVariableResultAt(0).AttributeValue()
+            }
+            out = out + "GetVariables=" + st2 + ";"
+        }
+        out = out + Program.Line("TriggerMessage", st.TriggerMessage("Heartbeat", 0)) + ";"
+        out = out + Program.Line("UnlockConnector", st.UnlockConnector(1, 1)) + ";"
+        out = out + Program.Line("ClearCache", st.ClearCache()) + ";"
+        // an invalid request is refused locally, never sent
+        out = out + Program.Line("BadReset", st.Reset("Sideways")) + ";"
+        st.SetAttribute("results", out)
+    }
+
+    public static void Main(string[] args) {
+        let port: int = String_ToInt(Args_Get(1))
+        let profile: int = String_ToInt(Args_Get(2))
+        let csms: Csms = Csms.New(port).WithSecurityProfile(profile).WithHeartbeatInterval(60)
+        if (profile >= 2) { csms.WithTls(Args_Get(3), Args_Get(4)) }
+        if (profile == 3) { csms.WithClientCa(Args_Get(5)) }
+        csms.WithPasswordCheck((id: string, pw: string) => pw == "pw-" + id)
+        csms.WithStationCheck((id: string) => !String_StartsWith(id, "UNKNOWN"))
+        if (Env_Get("OCPP_TEST_LOG") != "") {
+            csms.WithLog((msg: string) => {
+                Console.WriteLine("[csms] " + msg)
+                return 0
+            })
+        }
+
+        csms.On("BootNotification", (req: OcppRequest) => {
+            if (String_StartsWith(req.StationId, "PENDING")) {
+                let p = OcppJson.NewObject()
+                OcppJson.PutStr(p, "currentTime", Ocpp.Now())
+                OcppJson.PutInt(p, "interval", 10)
+                OcppJson.PutStr(p, "status", "Pending")
+                req.Station.State = "Pending"
+                return p
+            }
+            return csms.DefaultResponse(req)
+        })
+
+        csms.On("DataTransfer", (req: OcppRequest) => {
+            let st: Station = req.Station
+            let msg: string = OcppJson.Str(req.Payload, "messageId")
+            if (OcppJson.Str(req.Payload, "vendorId") != "test") { return csms.DefaultResponse(req) }
+            let p = OcppJson.NewObject()
+            OcppJson.PutStr(p, "status", "Accepted")
+            if (msg == "run-commands") {
+                st.SetAttribute("results", "")
+                Async.FiberSpawn((x: int) => {
+                    Program.RunCommands(st)
+                    return 0
+                }, 0)
+            }
+            if (msg == "inline-reset") {
+                var kind: string = "Immediate"
+                if (st.Version == "1.6") { kind = "Hard" }
+                let r: OcppResult = st.Reset(kind)
+                OcppJson.PutStr(p, "data", Program.Line("Reset", r))
+            }
+            if (msg == "run-timeout") {
+                st.SetAttribute("results", "")
+                Async.FiberSpawn((x: int) => {
+                    let p2 = OcppJson.NewObject()
+                    if (st.Version == "1.6") { OcppJson.PutStr(p2, "type", "Soft") } else { OcppJson.PutStr(p2, "type", "OnIdle") }
+                    let r: OcppResult = st.CallWithTimeout("Reset", p2, 500)
+                    var to: string = "no"
+                    if (r.TimedOut) { to = "yes" }
+                    st.SetAttribute("results", Program.Line("Reset", r) + ";timedout=" + to)
+                    return 0
+                }, 0)
+            }
+            if (msg == "run-two") {
+                st.SetAttribute("results", "")
+                Async.FiberSpawn((x: int) => {
+                    let r: OcppResult = st.ClearCache()
+                    st.SetAttribute("results", st.Attribute("results") + Program.Line("A", r) + ";")
+                    return 0
+                }, 0)
+                Async.FiberSpawn((x: int) => {
+                    let r: OcppResult = st.ClearCache()
+                    st.SetAttribute("results", st.Attribute("results") + Program.Line("B", r) + ";")
+                    return 0
+                }, 0)
+            }
+            if (msg == "slow") {
+                Async.FiberSleep(1500)
+                OcppJson.PutStr(p, "data", "slow")
+            }
+            if (msg == "results") {
+                OcppJson.PutStr(p, "data", st.Attribute("results"))
+            }
+            if (msg == "stats") {
+                OcppJson.PutStr(p, "data", "malformed=" + String_FromInt(st.Rpc.Malformed)
+                    + ";late=" + String_FromInt(st.Rpc.LateResults)
+                    + ";errorsSent=" + String_FromInt(st.Rpc.ErrorsSent)
+                    + ";state=" + st.State
+                    + ";status=" + st.ConnectorStatus(1, 1) + "|" + st.ConnectorStatus(0, 1)
+                    + ";stations=" + String_FromInt(csms.Count()))
+            }
+            if (msg == "stop") {
+                Http1.RequestShutdown()
+            }
+            return p
+        })
+
+        let rc: int = csms.Serve()
+        Console.WriteLine("csms stopped rc=" + String_FromInt(rc))
+    }
+}

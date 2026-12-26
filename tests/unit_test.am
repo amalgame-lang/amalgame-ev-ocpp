@@ -1,0 +1,100 @@
+// Unit tests: frames, validation, typed messages, helpers (no network).
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Ev.Ocpp
+
+public class Program {
+    public static void Check(bool ok, string label) {
+        if (ok) { Console.WriteLine("[PASS] " + label) } else { Console.WriteLine("[FAIL] " + label) }
+    }
+
+    public static JsonValue J(string s) { return OcppJson.Parse(s) }
+
+    public static string Code(string version, string message, string payload) {
+        let c: OcppCheck = OcppValidator.Check(version, message, OcppJson.Parse(payload))
+        if (c.Ok) { return "ok" }
+        return c.Code
+    }
+
+    public static void Main(string[] args) {
+        // ── frames ──
+        let call: string = OcppFrame.EncodeCall("id-1", "Heartbeat", OcppJson.NewObject())
+        Program.Check(call == "[2,\"id-1\",\"Heartbeat\",{}]", "EncodeCall")
+        let f: OcppFrame = OcppFrame.Parse(call, "2.0.1")
+        Program.Check(f.Valid && f.Type == 2 && f.Id == "id-1" && f.Action == "Heartbeat" && f.Payload.IsObject(), "Parse CALL")
+        let res: OcppFrame = OcppFrame.Parse(OcppFrame.EncodeResult("x", Program.J("{\"a\":1}")), "1.6")
+        Program.Check(res.Valid && res.Type == 3 && OcppJson.Int(res.Payload, "a") == 1, "CALLRESULT round trip")
+        let err: OcppFrame = OcppFrame.Parse(OcppFrame.EncodeError("y", "GenericError", "boom \"quoted\"", null), "1.6")
+        Program.Check(err.Valid && err.Type == 4 && err.ErrorCode == "GenericError" && err.ErrorDescription == "boom \"quoted\"" && err.ErrorDetails.IsObject(), "CALLERROR round trip, escaping")
+        let parts = new List<string>()
+        for i in 0..300 { parts.Add("é") }
+        let longText: string = String_Join(parts, "")
+        let cut: OcppFrame = OcppFrame.Parse(OcppFrame.EncodeError("z", "GenericError", longText, null), "2.0.1")
+        Program.Check(cut.Valid && String_Length(cut.ErrorDescription) <= 255 && Ocpp.Utf8Length(cut.ErrorDescription) == 127, "error description cut to 255 bytes on a character boundary")
+        Program.Check(!OcppFrame.Parse("[6,\"s\",\"Heartbeat\",{}]", "2.0.1").Valid, "SEND refused before 2.1")
+        let send: OcppFrame = OcppFrame.Parse(OcppFrame.EncodeSend("s", "NotifyPeriodicEventStream", OcppJson.NewObject()), "2.1")
+        Program.Check(send.Valid && send.Type == 6, "SEND accepted in 2.1")
+        let cre: OcppFrame = OcppFrame.Parse(OcppFrame.EncodeResultError("r", "FormatViolation", "bad", null), "2.1")
+        Program.Check(cre.Valid && cre.Type == 5, "CALLRESULTERROR in 2.1")
+        let bad: OcppFrame = OcppFrame.Parse("[2,\"q\",\"Heartbeat\"]", "2.0.1")
+        Program.Check(!bad.Valid && bad.Problem == "RpcFrameworkError" && bad.Id == "q", "short CALL -> RpcFrameworkError, id kept")
+        Program.Check(OcppFrame.Parse("[2,\"q\",\"Heartbeat\"]", "1.6").Problem == "FormationViolation", "1.6 names it FormationViolation")
+
+        // ── error code names per version ──
+        Program.Check(Ocpp.OccurrenceViolation("1.6") == "OccurenceConstraintViolation" && Ocpp.OccurrenceViolation("2.1") == "OccurrenceConstraintViolation", "occurrence code spelled per version")
+        Program.Check(Ocpp.IsErrorCode("1.6", "FormationViolation") && !Ocpp.IsErrorCode("1.6", "FormatViolation") && Ocpp.IsErrorCode("2.0.1", "RpcFrameworkError"), "IsErrorCode per version")
+
+        // ── validation ──
+        Program.Check(OcppValidator.Knows("1.6", "StartTransaction") && !OcppValidator.Knows("2.0.1", "StartTransaction"), "StartTransaction is 1.6 only")
+        Program.Check(OcppValidator.Knows("2.1", "NotifyPeriodicEventStream") && !OcppValidator.Knows("2.0.1", "NotifyPeriodicEventStream"), "NotifyPeriodicEventStream is 2.1 only")
+        Program.Check(OcppValidator.Actions("1.6").Count() == 39 && OcppValidator.Actions("2.0.1").Count() == 64, "action counts 1.6=39, 2.0.1=64 (2.1=" + String_FromInt(OcppValidator.Actions("2.1").Count()) + ")")
+        Program.Check(Program.Code("1.6", "BootNotificationRequest", "{\"chargePointVendor\":\"V\",\"chargePointModel\":\"M\"}") == "ok", "1.6 boot valid")
+        Program.Check(Program.Code("1.6", "BootNotificationRequest", "{\"chargePointVendor\":\"V\"}") == "OccurenceConstraintViolation", "1.6 missing field")
+        Program.Check(Program.Code("1.6", "BootNotificationRequest", "{\"chargePointVendor\":\"012345678901234567890\",\"chargePointModel\":\"M\"}") == "PropertyConstraintViolation", "1.6 maxLength 20")
+        Program.Check(Program.Code("1.6", "BootNotificationRequest", "{\"chargePointVendor\":\"V\",\"chargePointModel\":\"M\",\"x\":1}") == "FormationViolation", "1.6 unknown property")
+        Program.Check(Program.Code("1.6", "MeterValuesRequest", "{\"connectorId\":1,\"meterValue\":[]}") == "OccurenceConstraintViolation", "1.6 minItems")
+        Program.Check(Program.Code("1.6", "SetChargingProfileRequest", "{\"connectorId\":1,\"csChargingProfiles\":{\"chargingProfileId\":1,\"stackLevel\":0,\"chargingProfilePurpose\":\"TxDefaultProfile\",\"chargingProfileKind\":\"Absolute\",\"chargingSchedule\":{\"chargingRateUnit\":\"A\",\"chargingSchedulePeriod\":[{\"startPeriod\":0,\"limit\":16.05}]}}}") == "PropertyConstraintViolation", "1.6 multipleOf 0.1")
+        Program.Check(Program.Code("1.6", "SetChargingProfileRequest", "{\"connectorId\":1,\"csChargingProfiles\":{\"chargingProfileId\":1,\"stackLevel\":0,\"chargingProfilePurpose\":\"TxDefaultProfile\",\"chargingProfileKind\":\"Absolute\",\"chargingSchedule\":{\"chargingRateUnit\":\"A\",\"chargingSchedulePeriod\":[{\"startPeriod\":0,\"limit\":16.1}]}}}") == "ok", "1.6 nested profile valid")
+        Program.Check(Program.Code("2.0.1", "BootNotificationRequest", "{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"M\",\"vendorName\":\"V\"}}") == "ok", "2.0.1 boot valid")
+        Program.Check(Program.Code("2.0.1", "BootNotificationRequest", "{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"M\"}}") == "OccurrenceConstraintViolation", "2.0.1 nested required (through $ref)")
+        Program.Check(Program.Code("2.0.1", "BootNotificationRequest", "{\"reason\":5,\"chargingStation\":{\"model\":\"M\",\"vendorName\":\"V\"}}") == "TypeConstraintViolation", "2.0.1 type")
+        Program.Check(Program.Code("2.0.1", "BootNotificationRequest", "{\"reason\":\"Bored\",\"chargingStation\":{\"model\":\"M\",\"vendorName\":\"V\"}}") == "PropertyConstraintViolation", "2.0.1 enum")
+        Program.Check(Program.Code("2.0.1", "HeartbeatResponse", "{\"currentTime\":\"2026-12-25T10:00:00+01:00\"}") == "ok", "date-time with offset")
+        Program.Check(Program.Code("2.0.1", "HeartbeatResponse", "{\"currentTime\":\"2026-13-25T10:00:00Z\"}") == "PropertyConstraintViolation", "date-time month 13")
+        Program.Check(Program.Code("2.0.1", "HeartbeatResponse", "{\"currentTime\":null}") == "TypeConstraintViolation", "null is not a string")
+        Program.Check(Program.Code("2.0.1", "DataTransferRequest", "{\"vendorId\":\"v\",\"data\":[1,{\"a\":null}]}") == "ok", "DataTransfer data accepts any JSON")
+        Program.Check(Program.Code("2.1", "BootNotificationRequest", "{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"M\",\"vendorName\":\"V\"}}") == "ok", "2.1 boot valid")
+        Program.Check(Program.Code("2.0.1", "SetChargingProfileRequest", "{\"evseId\":-1,\"chargingProfile\":{}}") != "ok", "2.0.1 bad profile refused")
+        Program.Check(Program.Code("2.0.1", "NoSuchRequest", "{}") == "NotImplemented", "unknown message")
+        Program.Check(Program.Code("1.6", "AuthorizeRequest", "{\"idTag\":\"ü\"}") == "ok", "maxLength counts characters, not bytes")
+
+        // ── typed messages ──
+        let b = new V201BootNotificationRequest()
+        b.SetReason("PowerUp").SetChargingStation(new V201ChargingStationType().SetModel("M1").SetVendorName("ACME"))
+        Program.Check(b.ToJson() == "{\"reason\":\"PowerUp\",\"chargingStation\":{\"model\":\"M1\",\"vendorName\":\"ACME\"}}", "typed 2.0.1 BootNotification builds the JSON")
+        Program.Check(OcppValidator.Check("2.0.1", "BootNotificationRequest", b.Raw).Ok, "typed payload validates")
+        let back: V201BootNotificationRequest = V201BootNotificationRequest.Of(Program.J(b.ToJson()))
+        Program.Check(back.ChargingStation().VendorName() == "ACME" && back.HasReason() && !back.ChargingStation().HasSerialNumber(), "typed getters")
+        b.SetReason("Watchdog")
+        Program.Check(String_Contains(b.ToJson(), "Watchdog") && !String_Contains(b.ToJson(), "PowerUp"), "setter replaces the value")
+        Program.Check(V201BootNotificationRequest.Action() == "BootNotification" && V16StartTransactionRequest.Action() == "StartTransaction", "Action() per message class")
+        let mv = new V16MeterValuesRequest()
+        mv.SetConnectorId(2).AddMeterValue(new V16MeterValuesRequestMeterValue().SetTimestamp(Ocpp.Now()).AddSampledValue(new V16MeterValuesRequestMeterValueSampledValue().SetValue("12.5")))
+        Program.Check(mv.MeterValueCount() == 1 && mv.MeterValueAt(0).SampledValueAt(0).Value() == "12.5" && OcppValidator.Check("1.6", "MeterValuesRequest", mv.Raw).Ok, "typed 1.6 nested arrays")
+        let sv = new V21SetVariablesRequest()
+        sv.AddSetVariableData(new V21SetVariableDataType().SetAttributeValue("60").SetComponent(new V21ComponentType().SetName("OCPPCommCtrlr")).SetVariable(new V21VariableType().SetName("HeartbeatInterval")))
+        Program.Check(OcppValidator.Check("2.1", "SetVariablesRequest", sv.Raw).Ok && sv.SetVariableDataAt(0).Component().Name() == "OCPPCommCtrlr", "typed 2.1 SetVariables")
+        let cp = new V201ChargingSchedulePeriodType()
+        cp.SetLimit(16.5).SetStartPeriod(0)
+        Program.Check(cp.Limit() == 16.5 && OcppJson.Num(Program.J("{\"l\":16}"), "l") == 16.0, "float fields, integer JSON read as float")
+
+        // ── helpers ──
+        let a: string = Ocpp.NewId()
+        let c: string = Ocpp.NewId()
+        Program.Check(a != c && String_Length(a) <= 36, "message ids unique, <= 36 chars")
+        Program.Check(Ocpp.IsDateTime(Ocpp.Now()), "Now() is an RFC 3339 date-time")
+        Program.Check(Ocpp.VersionOf("ocpp2.0.1") == "2.0.1" && Ocpp.VersionOf("ocpp3") == "", "VersionOf")
+    }
+}

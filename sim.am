@@ -1,0 +1,430 @@
+// amalgame-ev-ocpp — StationSim: a charging station simulator.
+//
+// A blocking client (amalgame-net-websocket): one simulator per thread
+// or process. It answers the CSMS commands with plausible defaults
+// (Accepted, its configuration / variables, Unlocked ...) and records
+// them in Received; scenario helpers send the station side of a
+// charging session for each version.
+//
+//   let sim = new StationSim("CP-1", "2.0.1")
+//   sim.WithPassword("secret")
+//   if (sim.Connect("127.0.0.1", 9000, "/ocpp/")) {
+//       sim.Boot()
+//       sim.ChargingSession("TAG-1", 1, 3)
+//       sim.Close()
+//   }
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+import Amalgame.Net.WebSocket
+
+public class StationSim {
+    public Id:           string
+    public Version:      string       // requested version; Connect keeps what the CSMS chose
+    public Protocols:    string       // offered subprotocols (default: the version's)
+    public Password:     string       // "" = no Basic auth
+    public CaFile:       string       // wss when set (or WithTls)
+    public CertFile:     string
+    public KeyFile:      string
+    public UseTls:       bool
+    public Ws:           AmalgameWebSocket
+    public Rpc:          OcppRpc
+    public LastStatus:   int          // HTTP status of the last handshake
+    public TimeoutMs:    int
+    public Config:       Map<string, string>     // 1.6 keys / 2.x "Component/Variable"
+    public Received:     List<string>            // actions the CSMS sent us
+    public TransactionId: string                 // current transaction ("" none)
+    public MeterWh:      int
+    public SeqNo:        int
+    public Model:        string
+    public Vendor:       string
+    public ExtraHandlers: Map<string, Closure<OcppRequest, JsonValue>>
+
+    public StationSim(string id, string version) {
+        this.Id = id
+        this.Version = version
+        this.Protocols = Ocpp.ProtocolOf(version)
+        this.Password = ""
+        this.CaFile = ""
+        this.CertFile = ""
+        this.KeyFile = ""
+        this.UseTls = false
+        this.Ws = null
+        this.Rpc = new OcppRpc(version)
+        this.LastStatus = 0
+        this.TimeoutMs = 10000
+        this.Config = new Map<string, string>()
+        this.Received = new List<string>()
+        this.TransactionId = ""
+        this.MeterWh = 0
+        this.SeqNo = 0
+        this.Model = "SimModel"
+        this.Vendor = "AmalgameSim"
+        this.ExtraHandlers = new Map<string, Closure<OcppRequest, JsonValue>>()
+        this.Config.Set("HeartbeatInterval", "300")
+        this.Config.Set("OCPPCommCtrlr/HeartbeatInterval", "300")
+    }
+
+    public StationSim WithPassword(string pw) { this.Password = pw; return this }
+    public StationSim WithProtocols(string csv) { this.Protocols = csv; return this }
+    public StationSim WithTls(string caFile, string certFile, string keyFile) {
+        this.UseTls = true
+        this.CaFile = caFile
+        this.CertFile = certFile
+        this.KeyFile = keyFile
+        return this
+    }
+    public StationSim WithTimeoutMs(int ms) { this.TimeoutMs = ms; return this }
+
+    // Replace the default answer to a CSMS command.
+    public StationSim On(string action, Closure<OcppRequest, JsonValue> h) {
+        this.ExtraHandlers.Set(action, h)
+        return this
+    }
+
+    // Connect to host:port, path prefix + id. False when refused
+    // (LastStatus has the HTTP status, 0 = no HTTP answer).
+    public bool Connect(string host, int port, string pathPrefix) {
+        var headers: string = ""
+        if (this.Password != "") { headers = WebSocket.BasicAuthHeader(this.Id, this.Password) }
+        let path: string = pathPrefix + this.Id
+        if (this.UseTls) {
+            this.Ws = WebSocket.ConnectTls(host, port, path, this.Protocols, headers, this.CaFile, this.CertFile, this.KeyFile)
+        } else {
+            this.Ws = WebSocket.ConnectEx(host, port, path, this.Protocols, headers)
+        }
+        this.LastStatus = WebSocket.LastStatus()
+        if (this.Ws == null) { return false }
+        let chosen: string = Ocpp.VersionOf(WebSocket.Subprotocol(this.Ws))
+        if (chosen != "") { this.Version = chosen }
+        this.Rpc = new OcppRpc(this.Version)
+        this.Rpc.StationId = this.Id
+        this.Rpc.Sim = this
+        let me = this
+        let send: Closure<string, bool> = text => me.SendText(text)
+        let wait: Closure<int, bool> = ms => me.ReadOne(ms)
+        let fb: Closure<OcppRequest, JsonValue> = req => me.Answer(req)
+        this.Rpc.SendFn = send
+        this.Rpc.WaitFn = wait
+        this.Rpc.Fallback = fb
+        return true
+    }
+
+    public bool IsConnected() { return this.Ws != null && WebSocket.IsConnected(this.Ws) }
+
+    public bool SendText(string text) {
+        if (this.Ws == null) { return false }
+        return WebSocket.SendText(this.Ws, text)
+    }
+
+    // Read one message (at most ms) and handle it.
+    public bool ReadOne(int ms) {
+        if (!this.IsConnected()) { return false }
+        let text: string = WebSocket.ReceiveTextTimeout(this.Ws, ms)
+        if (WebSocket.TimedOut(this.Ws)) { return true }
+        if (!WebSocket.IsConnected(this.Ws)) { return false }
+        this.Rpc.HandleText(text)
+        return true
+    }
+
+    // Handle CSMS commands for ms milliseconds.
+    public void Pump(int ms) {
+        let end: int = Ocpp.MonoMs() + ms
+        while (this.IsConnected()) {
+            let left: int = end - Ocpp.MonoMs()
+            if (left <= 0) { return }
+            this.ReadOne(left)
+        }
+    }
+
+    // Send raw text, return the next raw message ("" after timeoutMs).
+    // For protocol tests: incoming CALLs are not handled here.
+    public string RawExchange(string text, int timeoutMs) {
+        if (!this.SendText(text)) { return "" }
+        if (timeoutMs <= 0) { return "" }
+        return WebSocket.ReceiveTextTimeout(this.Ws, timeoutMs)
+    }
+
+    // The next raw message (at most ms; "" on timeout), not handled.
+    public string RawReceive(int ms) {
+        if (!this.IsConnected()) { return "" }
+        return WebSocket.ReceiveTextTimeout(this.Ws, ms)
+    }
+
+    public void Close() {
+        if (this.Ws != null) { WebSocket.CloseWithCode(this.Ws, 1000, "bye") }
+    }
+
+    public OcppResult Call(string action, JsonValue payload) {
+        return this.Rpc.Call(action, payload, this.TimeoutMs)
+    }
+
+    public bool Is16() { return this.Version == "1.6" }
+
+    // ── station → CSMS messages ───────────────────────
+    public OcppResult Boot() {
+        let p = OcppJson.NewObject()
+        if (this.Is16()) {
+            OcppJson.PutStr(p, "chargePointVendor", this.Vendor)
+            OcppJson.PutStr(p, "chargePointModel", this.Model)
+            OcppJson.PutStr(p, "chargePointSerialNumber", this.Id)
+        } else {
+            let cs = OcppJson.NewObject()
+            OcppJson.PutStr(cs, "model", this.Model)
+            OcppJson.PutStr(cs, "vendorName", this.Vendor)
+            OcppJson.PutStr(cs, "serialNumber", this.Id)
+            OcppJson.Put(p, "chargingStation", cs)
+            OcppJson.PutStr(p, "reason", "PowerUp")
+        }
+        return this.Call("BootNotification", p)
+    }
+
+    public OcppResult Heartbeat() { return this.Call("Heartbeat", OcppJson.NewObject()) }
+
+    // status: 1.6 ChargePointStatus (Available, Preparing, Charging, ...);
+    // 2.x ConnectorStatus (Available, Occupied, ...). 1.6 uses connector only.
+    public OcppResult Status(int evse, int connector, string status) {
+        let p = OcppJson.NewObject()
+        if (this.Is16()) {
+            OcppJson.PutInt(p, "connectorId", connector)
+            OcppJson.PutStr(p, "errorCode", "NoError")
+            OcppJson.PutStr(p, "status", status)
+        } else {
+            OcppJson.PutStr(p, "timestamp", Ocpp.Now())
+            OcppJson.PutStr(p, "connectorStatus", status)
+            OcppJson.PutInt(p, "evseId", evse)
+            OcppJson.PutInt(p, "connectorId", connector)
+        }
+        return this.Call("StatusNotification", p)
+    }
+
+    public OcppResult Authorize(string idTag) {
+        let p = OcppJson.NewObject()
+        if (this.Is16()) {
+            OcppJson.PutStr(p, "idTag", idTag)
+        } else {
+            OcppJson.Put(p, "idToken", StationSim.Token(idTag))
+        }
+        return this.Call("Authorize", p)
+    }
+
+    public static JsonValue Token(string idTag) {
+        let t = OcppJson.NewObject()
+        OcppJson.PutStr(t, "idToken", idTag)
+        OcppJson.PutStr(t, "type", "ISO14443")
+        return t
+    }
+
+    // 1.6 StartTransaction; sets TransactionId from the answer.
+    public OcppResult StartTransaction(int connector, string idTag) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutInt(p, "connectorId", connector)
+        OcppJson.PutStr(p, "idTag", idTag)
+        OcppJson.PutInt(p, "meterStart", this.MeterWh)
+        OcppJson.PutStr(p, "timestamp", Ocpp.Now())
+        let r: OcppResult = this.Call("StartTransaction", p)
+        if (r.Ok) { this.TransactionId = String_FromInt(OcppJson.Int(r.Payload, "transactionId")) }
+        return r
+    }
+
+    // 1.6 StopTransaction of TransactionId.
+    public OcppResult StopTransaction(string idTag, string reason) {
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "idTag", idTag)
+        OcppJson.PutInt(p, "meterStop", this.MeterWh)
+        OcppJson.PutStr(p, "timestamp", Ocpp.Now())
+        OcppJson.PutInt(p, "transactionId", String_ToInt(this.TransactionId))
+        OcppJson.PutStr(p, "reason", reason)
+        let r: OcppResult = this.Call("StopTransaction", p)
+        if (r.Ok) { this.TransactionId = "" }
+        return r
+    }
+
+    // Energy meter sample (1.6 MeterValues / 2.x MeterValues), Wh.
+    public OcppResult MeterValues(int evse, int connector) {
+        let sv = OcppJson.NewObject()
+        OcppJson.PutStr(sv, "measurand", "Energy.Active.Import.Register")
+        let mv = OcppJson.NewObject()
+        OcppJson.PutStr(mv, "timestamp", Ocpp.Now())
+        let p = OcppJson.NewObject()
+        if (this.Is16()) {
+            OcppJson.PutStr(sv, "value", String_FromInt(this.MeterWh))
+            OcppJson.PutStr(sv, "unit", "Wh")
+            OcppJson.Add(mv, "sampledValue", sv)
+            OcppJson.PutInt(p, "connectorId", connector)
+            if (this.TransactionId != "") { OcppJson.PutInt(p, "transactionId", String_ToInt(this.TransactionId)) }
+        } else {
+            OcppJson.PutNum(sv, "value", OcppJson.IntToFloat(this.MeterWh))
+            OcppJson.Add(mv, "sampledValue", sv)
+            OcppJson.PutInt(p, "evseId", evse)
+        }
+        OcppJson.Add(p, "meterValue", mv)
+        return this.Call("MeterValues", p)
+    }
+
+    // 2.x TransactionEvent. eventType Started / Updated / Ended.
+    public OcppResult TransactionEvent(string eventType, string trigger, int evse, string idTag) {
+        this.SeqNo = this.SeqNo + 1
+        let p = OcppJson.NewObject()
+        OcppJson.PutStr(p, "eventType", eventType)
+        OcppJson.PutStr(p, "timestamp", Ocpp.Now())
+        OcppJson.PutStr(p, "triggerReason", trigger)
+        OcppJson.PutInt(p, "seqNo", this.SeqNo)
+        let ti = OcppJson.NewObject()
+        OcppJson.PutStr(ti, "transactionId", this.TransactionId)
+        if (eventType == "Ended") { OcppJson.PutStr(ti, "stoppedReason", "Local") }
+        if (eventType != "Ended") { OcppJson.PutStr(ti, "chargingState", "Charging") }
+        OcppJson.Put(p, "transactionInfo", ti)
+        let ev = OcppJson.NewObject()
+        OcppJson.PutInt(ev, "id", evse)
+        OcppJson.PutInt(ev, "connectorId", 1)
+        OcppJson.Put(p, "evse", ev)
+        if (idTag != "") { OcppJson.Put(p, "idToken", StationSim.Token(idTag)) }
+        let sv = OcppJson.NewObject()
+        OcppJson.PutNum(sv, "value", OcppJson.IntToFloat(this.MeterWh))
+        OcppJson.PutStr(sv, "measurand", "Energy.Active.Import.Register")
+        let mv = OcppJson.NewObject()
+        OcppJson.PutStr(mv, "timestamp", Ocpp.Now())
+        OcppJson.Add(mv, "sampledValue", sv)
+        OcppJson.Add(p, "meterValue", mv)
+        return this.Call("TransactionEvent", p)
+    }
+
+    // A whole charging session, station side: authorize, start, meter
+    // `samples` times, stop. Returns 0, or the number of the step that
+    // failed (1 authorize, 2 status, 3 start, 4 meter, 5 stop, 6 status).
+    public int ChargingSession(string idTag, int evse, int samples) {
+        if (!this.Authorize(idTag).Ok) { return 1 }
+        if (this.Is16()) {
+            if (!this.Status(0, evse, "Preparing").Ok) { return 2 }
+            let st: OcppResult = this.StartTransaction(evse, idTag)
+            if (!st.Ok || OcppJson.Str(OcppJson.Obj(st.Payload, "idTagInfo"), "status") != "Accepted") { return 3 }
+            this.Status(0, evse, "Charging")
+            for i in 0..samples {
+                this.MeterWh = this.MeterWh + 1500
+                if (!this.MeterValues(0, evse).Ok) { return 4 }
+            }
+            if (!this.StopTransaction(idTag, "Local").Ok) { return 5 }
+            if (!this.Status(0, evse, "Available").Ok) { return 6 }
+            return 0
+        }
+        if (!this.Status(evse, 1, "Occupied").Ok) { return 2 }
+        this.TransactionId = Ocpp.NewId()
+        let started: OcppResult = this.TransactionEvent("Started", "Authorized", evse, idTag)
+        if (!started.Ok) { return 3 }
+        for i in 0..samples {
+            this.MeterWh = this.MeterWh + 1500
+            if (!this.TransactionEvent("Updated", "MeterValuePeriodic", evse, "").Ok) { return 4 }
+        }
+        if (!this.TransactionEvent("Ended", "StopAuthorized", evse, idTag).Ok) { return 5 }
+        this.TransactionId = ""
+        if (!this.Status(evse, 1, "Available").Ok) { return 6 }
+        return 0
+    }
+
+    // ── default answers to CSMS commands ──────────────
+    public JsonValue Answer(OcppRequest req) {
+        this.Received.Add(req.Action)
+        if (this.ExtraHandlers.Has(req.Action)) {
+            let h: Closure<OcppRequest, JsonValue> = this.ExtraHandlers.Get(req.Action)
+            return h(req)
+        }
+        let a: string = req.Action
+        let p = OcppJson.NewObject()
+        if (a == "GetConfiguration") {
+            let wanted: JsonValue = req.Payload.Get("key")
+            let keys: List<string> = this.Config.Keys()
+            let n: int = keys.Count()
+            for i in 0..n {
+                let k: string = keys.Get(i)
+                if (String_Contains(k, "/")) { continue }
+                var take: bool = !wanted.IsArray() || wanted.Length() == 0
+                if (wanted.IsArray()) {
+                    let nw: int = wanted.Length()
+                    for j in 0..nw {
+                        if (wanted.At(j).AsString() == k) { take = true }
+                    }
+                }
+                if (take) {
+                    let e = OcppJson.NewObject()
+                    OcppJson.PutStr(e, "key", k)
+                    OcppJson.PutBool(e, "readonly", false)
+                    OcppJson.PutStr(e, "value", this.Config.Get(k))
+                    OcppJson.Add(p, "configurationKey", e)
+                }
+            }
+            if (wanted.IsArray()) {
+                let nw2: int = wanted.Length()
+                for j2 in 0..nw2 {
+                    let k2: string = wanted.At(j2).AsString()
+                    if (!this.Config.Has(k2)) { OcppJson.AddStr(p, "unknownKey", k2) }
+                }
+            }
+            return p
+        }
+        if (a == "ChangeConfiguration") {
+            this.Config.Set(OcppJson.Str(req.Payload, "key"), OcppJson.Str(req.Payload, "value"))
+            OcppJson.PutStr(p, "status", "Accepted")
+            return p
+        }
+        if (a == "GetVariables") {
+            let items: JsonValue = req.Payload.Get("getVariableData")
+            let n: int = items.Length()
+            for i in 0..n {
+                let it: JsonValue = items.At(i)
+                let comp: string = OcppJson.Str(OcppJson.Obj(it, "component"), "name")
+                let vr: string = OcppJson.Str(OcppJson.Obj(it, "variable"), "name")
+                let key: string = comp + "/" + vr
+                let r = OcppJson.NewObject()
+                if (this.Config.Has(key)) {
+                    OcppJson.PutStr(r, "attributeStatus", "Accepted")
+                    OcppJson.PutStr(r, "attributeValue", this.Config.Get(key))
+                } else {
+                    OcppJson.PutStr(r, "attributeStatus", "UnknownVariable")
+                }
+                OcppJson.Put(r, "component", OcppJson.Obj(it, "component"))
+                OcppJson.Put(r, "variable", OcppJson.Obj(it, "variable"))
+                OcppJson.Add(p, "getVariableResult", r)
+            }
+            return p
+        }
+        if (a == "SetVariables") {
+            let items: JsonValue = req.Payload.Get("setVariableData")
+            let n: int = items.Length()
+            for i in 0..n {
+                let it: JsonValue = items.At(i)
+                let comp: string = OcppJson.Str(OcppJson.Obj(it, "component"), "name")
+                let vr: string = OcppJson.Str(OcppJson.Obj(it, "variable"), "name")
+                this.Config.Set(comp + "/" + vr, OcppJson.Str(it, "attributeValue"))
+                let r = OcppJson.NewObject()
+                OcppJson.PutStr(r, "attributeStatus", "Accepted")
+                OcppJson.Put(r, "component", OcppJson.Obj(it, "component"))
+                OcppJson.Put(r, "variable", OcppJson.Obj(it, "variable"))
+                OcppJson.Add(p, "setVariableResult", r)
+            }
+            return p
+        }
+        if (a == "UnlockConnector") {
+            OcppJson.PutStr(p, "status", "Unlocked")
+            return p
+        }
+        if (a == "DataTransfer") {
+            OcppJson.PutStr(p, "status", "Accepted")
+            return p
+        }
+        if (a == "GetLocalListVersion") {
+            OcppJson.PutInt(p, "listVersion", 0)
+            return p
+        }
+        // Reset, ChangeAvailability, Remote/Request Start/Stop,
+        // TriggerMessage, ClearCache ... : {"status": "Accepted"}
+        OcppJson.PutStr(p, "status", "Accepted")
+        let chk: OcppCheck = OcppValidator.Check(req.Version, a + "Response", p)
+        if (chk.Ok) { return p }
+        let empty = OcppJson.NewObject()
+        let chk2: OcppCheck = OcppValidator.Check(req.Version, a + "Response", empty)
+        if (chk2.Ok) { return empty }
+        return req.Error(Ocpp.NotSupported(), a + " is not simulated")
+    }
+}

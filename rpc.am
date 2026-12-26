@@ -1,0 +1,380 @@
+// amalgame-ev-ocpp — the RPC layer shared by the CSMS (Station) and the
+// station simulator (StationSim).
+//
+// OcppRpc turns received text into handler calls and call results, and
+// sends CALLs with correlation and a timeout. It does not own the
+// connection: the owner gives it two closures,
+//
+//   SendFn(text) -> bool     write one text message
+//   WaitFn(ms)   -> bool     make progress for at most ms milliseconds:
+//                            read and HandleText one message when the
+//                            caller is the connection's reader, sleep
+//                            otherwise; false once the connection is gone
+//
+// One CALL at a time in each direction (OCPP-J): Call waits for the
+// previous outgoing CALL to finish before sending. Incoming CALLs are
+// handled in order by the reader, so a peer never has two outstanding.
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+
+// An incoming CALL (or 2.1 SEND), as a handler sees it.
+public class OcppRequest {
+    public Version:          string
+    public Action:           string
+    public Id:               string
+    public Payload:          JsonValue
+    public StationId:        string
+    public Station:          Station       // CSMS side; null in the simulator
+    public Sim:              StationSim    // simulator side; null in the CSMS
+    public Unconfirmed:      bool          // a 2.1 SEND: the answer is dropped
+    public ErrorCode:        string        // set by Error(): answer with a CALLERROR
+    public ErrorDescription: string
+    public ErrorDetails:     JsonValue
+
+    public OcppRequest() {
+        this.Version = ""
+        this.Action = ""
+        this.Id = ""
+        this.Payload = null
+        this.StationId = ""
+        this.Station = null
+        this.Sim = null
+        this.Unconfirmed = false
+        this.ErrorCode = ""
+        this.ErrorDescription = ""
+        this.ErrorDetails = null
+    }
+
+    // Answer with a CALLERROR instead of a CALLRESULT. Return null
+    // from the handler after calling this.
+    public JsonValue Error(string code, string description) {
+        this.ErrorCode = code
+        this.ErrorDescription = description
+        return null
+    }
+
+    public bool Is16() { return this.Version == "1.6" }
+}
+
+// The outcome of an outgoing CALL.
+public class OcppResult {
+    public Ok:               bool        // a valid CALLRESULT came back
+    public Payload:          JsonValue   // its payload (an empty object otherwise)
+    public ErrorCode:        string      // CALLERROR code, or a local failure:
+                                         // "Timeout", "NotConnected", "Busy",
+                                         // or a validation code (request or response)
+    public ErrorDescription: string
+    public ErrorDetails:     JsonValue
+    public TimedOut:         bool
+    public LatencyUs:        int         // send to result, microseconds
+
+    public OcppResult() {
+        this.Ok = false
+        this.Payload = OcppJson.NewObject()
+        this.ErrorCode = ""
+        this.ErrorDescription = ""
+        this.ErrorDetails = OcppJson.NewObject()
+        this.TimedOut = false
+        this.LatencyUs = 0
+    }
+
+    public static OcppResult Failed(string code, string description) {
+        let r = new OcppResult()
+        r.ErrorCode = code
+        r.ErrorDescription = description
+        return r
+    }
+
+    // payload.status, the field most responses carry.
+    public string Status() { return OcppJson.Str(this.Payload, "status") }
+
+    public string ToJson() {
+        if (this.Ok) { return Json.Encode(this.Payload) }
+        return "error " + this.ErrorCode + ": " + this.ErrorDescription
+    }
+}
+
+public class OcppRpc {
+    public Version:          string
+    public Handlers:         Map<string, Closure<OcppRequest, JsonValue>>
+    public Fallback:         Closure<OcppRequest, JsonValue>   // no handler for the action
+    public SendFn:           Closure<string, bool>
+    public WaitFn:           Closure<int, bool>
+    public LogFn:            Closure<string, int>
+    public Validate:         bool      // check received payloads (default true)
+    public ValidateOutgoing: bool      // check our CALLs and answers (default true)
+    public Station:          Station
+    public Sim:              StationSim
+    public StationId:        string
+
+    // the outgoing CALL in flight ("" when none)
+    public PendingId:        string
+    public PendingAction:    string
+    public PendingDone:      bool
+    public PendingResult:    OcppResult
+    public PendingStartUs:   int
+
+    // counters
+    public CallsReceived:    int
+    public CallsSent:        int
+    public ErrorsSent:       int       // CALLERRORs we answered
+    public ErrorsReceived:   int       // CALLERRORs we got
+    public Malformed:        int       // frames we could not use
+    public LateResults:      int       // results with no matching CALL
+    public Closed:           bool
+
+    public OcppRpc(string version) {
+        this.Version = version
+        this.Handlers = new Map<string, Closure<OcppRequest, JsonValue>>()
+        this.Fallback = null
+        this.SendFn = null
+        this.WaitFn = null
+        this.LogFn = null
+        this.Validate = true
+        this.ValidateOutgoing = true
+        this.Station = null
+        this.Sim = null
+        this.StationId = ""
+        this.PendingId = ""
+        this.PendingAction = ""
+        this.PendingDone = false
+        this.PendingResult = null
+        this.PendingStartUs = 0
+        this.CallsReceived = 0
+        this.CallsSent = 0
+        this.ErrorsSent = 0
+        this.ErrorsReceived = 0
+        this.Malformed = 0
+        this.LateResults = 0
+        this.Closed = false
+    }
+
+    public void Log(string msg) {
+        if (this.LogFn != null) {
+            let f: Closure<string, int> = this.LogFn
+            f(this.StationId + ": " + msg)
+        }
+    }
+
+    private bool Send(string text) {
+        if (this.SendFn == null || this.Closed) { return false }
+        let f: Closure<string, bool> = this.SendFn
+        return f(text)
+    }
+
+    private bool Wait(int ms) {
+        if (this.WaitFn == null || this.Closed) { return false }
+        let f: Closure<int, bool> = this.WaitFn
+        return f(ms)
+    }
+
+    // ── outgoing ──────────────────────────────────────
+
+    // Send a CALL and wait for its result (or timeoutMs).
+    public OcppResult Call(string action, JsonValue payload0, int timeoutMs) {
+        var payload: JsonValue = payload0
+        if (payload == null) { payload = OcppJson.NewObject() }
+        if (this.ValidateOutgoing) {
+            let chk: OcppCheck = OcppValidator.Check(this.Version, action + "Request", payload)
+            if (!chk.Ok) {
+                return OcppResult.Failed(chk.Code, "request not sent: " + chk.Text)
+            }
+        }
+        let start: int = Ocpp.MonoMs()
+        // one outstanding CALL: wait for the slot
+        while (this.PendingId != "") {
+            let left: int = timeoutMs - (Ocpp.MonoMs() - start)
+            if (left <= 0) {
+                let r = OcppResult.Failed("Busy", "another CALL is still waiting for its result")
+                r.TimedOut = true
+                return r
+            }
+            if (!this.Wait(OcppRpc.Min(left, 50))) {
+                return OcppResult.Failed("NotConnected", "connection closed")
+            }
+        }
+        let id: string = Ocpp.NewId()
+        this.PendingId = id
+        this.PendingAction = action
+        this.PendingDone = false
+        this.PendingResult = null
+        this.PendingStartUs = Ocpp.MonoUs()
+        if (!this.Send(OcppFrame.EncodeCall(id, action, payload))) {
+            this.PendingId = ""
+            return OcppResult.Failed("NotConnected", "could not send")
+        }
+        this.CallsSent = this.CallsSent + 1
+        while (!this.PendingDone) {
+            let left: int = timeoutMs - (Ocpp.MonoMs() - start)
+            if (left <= 0) {
+                this.PendingId = ""
+                let r = OcppResult.Failed("Timeout", action + ": no answer within " + String_FromInt(timeoutMs) + " ms")
+                r.TimedOut = true
+                return r
+            }
+            if (!this.Wait(left)) {
+                this.PendingId = ""
+                return OcppResult.Failed("NotConnected", "connection closed while waiting for " + action)
+            }
+        }
+        let res: OcppResult = this.PendingResult
+        this.PendingId = ""
+        this.PendingResult = null
+        return res
+    }
+
+    // 2.1 SEND: an unconfirmed message (no result).
+    public bool SendUnconfirmed(string action, JsonValue payload) {
+        if (this.Version != "2.1") { return false }
+        if (this.ValidateOutgoing) {
+            let chk: OcppCheck = OcppValidator.Check(this.Version, action + "Request", payload)
+            if (!chk.Ok) { return false }
+        }
+        return this.Send(OcppFrame.EncodeSend(Ocpp.NewId(), action, payload))
+    }
+
+    private void Complete(OcppResult r) {
+        r.LatencyUs = Ocpp.MonoUs() - this.PendingStartUs
+        this.PendingResult = r
+        this.PendingDone = true
+    }
+
+    // ── incoming ──────────────────────────────────────
+
+    public void HandleText(string text) {
+        let f: OcppFrame = OcppFrame.Parse(text, this.Version)
+        if (!f.Valid) {
+            this.Malformed = this.Malformed + 1
+            this.Log("malformed frame: " + f.ProblemText)
+            if (f.Type == 3 && f.Id == this.PendingId && this.PendingId != "") {
+                // a result we cannot use: fail the call; 2.1 tells the peer
+                this.Complete(OcppResult.Failed(f.Problem, "invalid CALLRESULT: " + f.ProblemText))
+                if (this.Version == "2.1") {
+                    this.Send(OcppFrame.EncodeResultError(f.Id, f.Problem, f.ProblemText, null))
+                }
+                return
+            }
+            // results and errors are never answered; nor, in 2.1, SEND and CALLRESULTERROR
+            if (f.Type == 3 || f.Type == 4) { return }
+            if (this.Version == "2.1" && (f.Type == 5 || f.Type == 6)) { return }
+            this.ErrorsSent = this.ErrorsSent + 1
+            this.Send(OcppFrame.EncodeError(f.Id, f.Problem, f.ProblemText, null))
+            return
+        }
+        if (f.Type == 2 || f.Type == 6) {
+            this.Dispatch(f)
+            return
+        }
+        if (f.Type == 3) {
+            if (this.PendingId == "" || f.Id != this.PendingId) {
+                this.LateResults = this.LateResults + 1
+                this.Log("CALLRESULT " + f.Id + " matches no CALL (late or unknown)")
+                return
+            }
+            if (this.Validate) {
+                let chk: OcppCheck = OcppValidator.Check(this.Version, this.PendingAction + "Response", f.Payload)
+                if (!chk.Ok) {
+                    this.Complete(OcppResult.Failed(chk.Code, "invalid " + this.PendingAction + " response: " + chk.Text))
+                    if (this.Version == "2.1") {
+                        this.Send(OcppFrame.EncodeResultError(f.Id, chk.Code, chk.Text, null))
+                    }
+                    return
+                }
+            }
+            let r = new OcppResult()
+            r.Ok = true
+            r.Payload = f.Payload
+            this.Complete(r)
+            return
+        }
+        if (f.Type == 4) {
+            this.ErrorsReceived = this.ErrorsReceived + 1
+            if (this.PendingId == "" || f.Id != this.PendingId) {
+                this.LateResults = this.LateResults + 1
+                this.Log("CALLERROR " + f.Id + " matches no CALL: " + f.ErrorCode)
+                return
+            }
+            let r = new OcppResult()
+            r.ErrorCode = f.ErrorCode
+            r.ErrorDescription = f.ErrorDescription
+            r.ErrorDetails = f.ErrorDetails
+            this.Complete(r)
+            return
+        }
+        if (f.Type == 5) {
+            this.ErrorsReceived = this.ErrorsReceived + 1
+            this.Log("CALLRESULTERROR for " + f.Id + ": " + f.ErrorCode + " " + f.ErrorDescription)
+        }
+    }
+
+    private void Reply(OcppFrame f, string text) {
+        if (f.Type == 6) { return }       // SEND: never answered
+        this.Send(text)
+    }
+
+    private void Dispatch(OcppFrame f) {
+        this.CallsReceived = this.CallsReceived + 1
+        if (!OcppValidator.Knows(this.Version, f.Action)) {
+            this.ErrorsSent = this.ErrorsSent + 1
+            this.Reply(f, OcppFrame.EncodeError(f.Id, Ocpp.NotImplemented(), "unknown action " + f.Action, null))
+            return
+        }
+        if (this.Validate) {
+            let chk: OcppCheck = OcppValidator.Check(this.Version, f.Action + "Request", f.Payload)
+            if (!chk.Ok) {
+                this.ErrorsSent = this.ErrorsSent + 1
+                this.Reply(f, OcppFrame.EncodeError(f.Id, chk.Code, chk.Text, null))
+                return
+            }
+        }
+        let req = new OcppRequest()
+        req.Version = this.Version
+        req.Action = f.Action
+        req.Id = f.Id
+        req.Payload = f.Payload
+        req.StationId = this.StationId
+        req.Station = this.Station
+        req.Sim = this.Sim
+        req.Unconfirmed = f.Type == 6
+        var resp: JsonValue = null
+        if (this.Handlers.Has(f.Action)) {
+            let h: Closure<OcppRequest, JsonValue> = this.Handlers.Get(f.Action)
+            resp = h(req)
+        } else {
+            if (this.Fallback != null) {
+                let fb: Closure<OcppRequest, JsonValue> = this.Fallback
+                resp = fb(req)
+            } else {
+                req.Error(Ocpp.NotSupported(), f.Action + " is not supported")
+            }
+        }
+        if (req.ErrorCode != "") {
+            this.ErrorsSent = this.ErrorsSent + 1
+            this.Reply(f, OcppFrame.EncodeError(f.Id, req.ErrorCode, req.ErrorDescription, req.ErrorDetails))
+            return
+        }
+        if (resp == null) {
+            if (f.Type == 6) { return }
+            this.ErrorsSent = this.ErrorsSent + 1
+            this.Reply(f, OcppFrame.EncodeError(f.Id, Ocpp.InternalError(), "no answer for " + f.Action, null))
+            return
+        }
+        if (this.ValidateOutgoing && f.Type == 2) {
+            let chk: OcppCheck = OcppValidator.Check(this.Version, f.Action + "Response", resp)
+            if (!chk.Ok) {
+                this.Log("our " + f.Action + " answer is invalid: " + chk.Text)
+                this.ErrorsSent = this.ErrorsSent + 1
+                this.Reply(f, OcppFrame.EncodeError(f.Id, Ocpp.InternalError(), "invalid answer: " + chk.Text, null))
+                return
+            }
+        }
+        this.Reply(f, OcppFrame.EncodeResult(f.Id, resp))
+    }
+
+    public static int Min(int a, int b) {
+        if (a < b) { return a }
+        return b
+    }
+}

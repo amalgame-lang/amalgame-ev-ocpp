@@ -1,0 +1,290 @@
+// Example CSMS: stations over OCPP-J (1.6, 2.0.1, 2.1), state kept in
+// PostgreSQL, a small HTTP API to look at the stations and send commands.
+//
+//   OCPP_PORT=9000 HTTP_PORT=9001 PGHOST=... PGUSER=... PGPASSWORD=... \
+//   PGDATABASE=ocpp ./csms
+//
+// Stations connect to ws://host:9000/ocpp/<station id> with HTTP Basic
+// auth (security profile 1): user = station id, password = the one in the
+// station_passwords table, or OCPP_DEMO_PASSWORD when the table has no row
+// for it. Tables are created at start-up (see Store.Init).
+//
+// HTTP API (port HTTP_PORT, no authentication: keep it on a private
+// network or put a proxy in front):
+//   GET  /stations                          connected stations, JSON
+//   GET  /transactions                      the last 50 transactions
+//   POST /stations/<id>/reset               Soft (1.6) / OnIdle (2.x)
+//   POST /stations/<id>/start?tag=<idTag>   remote start on connector / EVSE 1
+//   POST /stations/<id>/stop?tx=<id>        remote stop
+//   POST /stations/<id>/unlock              unlock connector 1
+//
+// Database access goes through a connection pool (amalgame-database-
+// postgresql): a query parks its fiber, other stations keep being served.
+
+namespace App
+
+import Amalgame.Formats.Json
+import Amalgame.Net.Http
+import Amalgame.Async
+import Amalgame.Database.PostgreSQL
+import Amalgame.Ev.Ocpp
+
+public class Store {
+    public Db:   AmalgamePostgreSQL   // start-up only
+    public Pool: AmalgamePgPool
+
+    public Store(AmalgamePostgreSQL db, AmalgamePgPool pool) {
+        this.Db = db
+        this.Pool = pool
+    }
+
+    public void Init() {
+        PostgreSQL.Exec(this.Db, "CREATE TABLE IF NOT EXISTS stations (id TEXT PRIMARY KEY, version TEXT, vendor TEXT, model TEXT, connected BOOLEAN, last_boot TIMESTAMPTZ, last_seen TIMESTAMPTZ)")
+        PostgreSQL.Exec(this.Db, "CREATE TABLE IF NOT EXISTS station_passwords (id TEXT PRIMARY KEY, password TEXT NOT NULL)")
+        PostgreSQL.Exec(this.Db, "CREATE TABLE IF NOT EXISTS connector_status (station TEXT, evse INT, connector INT, status TEXT, at TIMESTAMPTZ, PRIMARY KEY (station, evse, connector))")
+        PostgreSQL.Exec(this.Db, "CREATE TABLE IF NOT EXISTS transactions (station TEXT, tx_id TEXT, id_tag TEXT, started_at TIMESTAMPTZ, stopped_at TIMESTAMPTZ, meter_start_wh DOUBLE PRECISION, meter_last_wh DOUBLE PRECISION, PRIMARY KEY (station, tx_id))")
+    }
+
+    public bool Exec(string sql, List<string> params) {
+        let db: AmalgamePostgreSQL = PostgreSQL.Acquire(this.Pool)
+        let ok: bool = PostgreSQL.ExecBind(db, sql, params)
+        if (!ok) { Console.WriteLine("db: " + PostgreSQL.LastError(db)) }
+        PostgreSQL.Release(this.Pool, db)
+        return ok
+    }
+
+    public string Password(string id) {
+        let p = new List<string>()
+        p.Add(id)
+        let db: AmalgamePostgreSQL = PostgreSQL.Acquire(this.Pool)
+        let rows: List<List<string>> = PostgreSQL.QueryBindAll(db, "SELECT password FROM station_passwords WHERE id = $1", p)
+        PostgreSQL.Release(this.Pool, db)
+        if (rows.Count() > 0) { return rows.Get(0).Get(0) }
+        return ""
+    }
+}
+
+public class Program {
+    public static List<string> L(List<string> xs) { return xs }
+
+    // A query parameter of the request target ("" when absent).
+    public static string Q(AmalgameH1Conn conn, string k) {
+        let t: string = H1Conn.RawTarget(conn)
+        let i: int = String_IndexOf(t, "?")
+        if (i < 0) { return "" }
+        let m: Map<string, string> = HttpRequest.ParseQuery(String_Substring(t, i + 1, String_Length(t) - i - 1))
+        if (m.Has(k)) { return m.Get(k) }
+        return ""
+    }
+
+    public static string EnvOr(string k, string d) {
+        let v: string = Env_Get(k)
+        if (v == "") { return d }
+        return v
+    }
+
+    // Energy register (Wh) in the first sampled value of a meterValue array.
+    public static string MeterWh(JsonValue meterValues, bool v16) {
+        let n: int = meterValues.Length()
+        if (n == 0) { return "" }
+        let sv: JsonValue = meterValues.At(n - 1).Get("sampledValue").At(0)
+        if (v16) { return sv.Get("value").AsString() }
+        return String_FromFloat(OcppJson.AsNum(sv.Get("value")))
+    }
+
+    public static string ResultJson(OcppResult r) {
+        let o = OcppJson.NewObject()
+        OcppJson.PutBool(o, "ok", r.Ok)
+        if (r.Ok) {
+            OcppJson.Put(o, "response", r.Payload)
+        } else {
+            OcppJson.PutStr(o, "error", r.ErrorCode)
+            OcppJson.PutStr(o, "description", r.ErrorDescription)
+        }
+        return Json.Encode(o)
+    }
+
+    public static void Main(string[] args) {
+        let ocppPort: int = String_ToInt(Program.EnvOr("OCPP_PORT", "9000"))
+        let httpPort: int = String_ToInt(Program.EnvOr("HTTP_PORT", "9001"))
+        let demoPassword: string = Env_Get("OCPP_DEMO_PASSWORD")
+        let db: AmalgamePostgreSQL = PostgreSQL.Open(Program.EnvOr("DATABASE_URL", ""))
+        if (!PostgreSQL.IsOpen(db)) {
+            Console.WriteLine("cannot open the database: " + PostgreSQL.LastError(db))
+            return
+        }
+        let pool: AmalgamePgPool = PostgreSQL.OpenPool(Program.EnvOr("DATABASE_URL", ""), 8)
+        let store: Store = new Store(db, pool)
+        store.Init()
+        PostgreSQL.Exec(db, "UPDATE stations SET connected = false")
+
+        let csms: Csms = Csms.New(ocppPort).WithSecurityProfile(1).WithHeartbeatInterval(300)
+        csms.WithPasswordCheck((id: string, pw: string) => {
+            let want: string = store.Password(id)
+            if (want != "") { return pw == want }
+            return demoPassword != "" && pw == demoPassword
+        })
+        csms.WithLog((msg: string) => {
+            Console.WriteLine("[ocpp] " + msg)
+            return 0
+        })
+        csms.WithOnConnect((st: Station) => {
+            store.Exec("INSERT INTO stations (id, version, connected, last_seen) VALUES ($1, $2, true, now()) ON CONFLICT (id) DO UPDATE SET version = $2, connected = true, last_seen = now()",
+                Program.L([st.Id, st.Version]))
+            return 0
+        })
+        csms.WithOnDisconnect((st: Station) => {
+            store.Exec("UPDATE stations SET connected = false, last_seen = now() WHERE id = $1", Program.L([st.Id]))
+            return 0
+        })
+
+        csms.On("BootNotification", (req: OcppRequest) => {
+            var vendor: string = ""
+            var model: string = ""
+            if (req.Is16()) {
+                let b: V16BootNotificationRequest = V16BootNotificationRequest.Of(req.Payload)
+                vendor = b.ChargePointVendor()
+                model = b.ChargePointModel()
+            } else {
+                let b2: V201BootNotificationRequest = V201BootNotificationRequest.Of(req.Payload)
+                vendor = b2.ChargingStation().VendorName()
+                model = b2.ChargingStation().Model()
+            }
+            store.Exec("UPDATE stations SET vendor = $2, model = $3, last_boot = now(), last_seen = now() WHERE id = $1",
+                Program.L([req.StationId, vendor, model]))
+            return csms.DefaultResponse(req)
+        })
+
+        csms.On("StatusNotification", (req: OcppRequest) => {
+            var evse: int = 0
+            var connector: int = OcppJson.Int(req.Payload, "connectorId")
+            var status: string = OcppJson.Str(req.Payload, "status")
+            if (!req.Is16()) {
+                evse = OcppJson.Int(req.Payload, "evseId")
+                status = OcppJson.Str(req.Payload, "connectorStatus")
+            }
+            store.Exec("INSERT INTO connector_status VALUES ($1, $2::int, $3::int, $4, now()) ON CONFLICT (station, evse, connector) DO UPDATE SET status = $4, at = now()",
+                Program.L([req.StationId, String_FromInt(evse), String_FromInt(connector), status]))
+            return csms.DefaultResponse(req)
+        })
+
+        // 1.6 transactions
+        csms.On("StartTransaction", (req: OcppRequest) => {
+            let resp: JsonValue = csms.DefaultResponse(req)
+            let s: V16StartTransactionRequest = V16StartTransactionRequest.Of(req.Payload)
+            store.Exec("INSERT INTO transactions (station, tx_id, id_tag, started_at, meter_start_wh, meter_last_wh) VALUES ($1, $2, $3, now(), $4::float8, $4::float8)",
+                Program.L([req.StationId, String_FromInt(OcppJson.Int(resp, "transactionId")), s.IdTag(), String_FromInt(s.MeterStart())]))
+            return resp
+        })
+        csms.On("StopTransaction", (req: OcppRequest) => {
+            let s: V16StopTransactionRequest = V16StopTransactionRequest.Of(req.Payload)
+            store.Exec("UPDATE transactions SET stopped_at = now(), meter_last_wh = $3::float8 WHERE station = $1 AND tx_id = $2",
+                Program.L([req.StationId, String_FromInt(s.TransactionId()), String_FromInt(s.MeterStop())]))
+            return csms.DefaultResponse(req)
+        })
+        csms.On("MeterValues", (req: OcppRequest) => {
+            if (req.Is16() && req.Payload.Has("transactionId")) {
+                let wh: string = Program.MeterWh(req.Payload.Get("meterValue"), true)
+                store.Exec("UPDATE transactions SET meter_last_wh = $3::float8 WHERE station = $1 AND tx_id = $2",
+                    Program.L([req.StationId, String_FromInt(OcppJson.Int(req.Payload, "transactionId")), wh]))
+            }
+            return csms.DefaultResponse(req)
+        })
+
+        // 2.x transactions
+        csms.On("TransactionEvent", (req: OcppRequest) => {
+            let ev: V201TransactionEventRequest = V201TransactionEventRequest.Of(req.Payload)
+            let tx: string = ev.TransactionInfo().TransactionId()
+            let wh: string = Program.MeterWh(req.Payload.Get("meterValue"), false)
+            if (ev.EventType() == "Started") {
+                store.Exec("INSERT INTO transactions (station, tx_id, id_tag, started_at, meter_start_wh, meter_last_wh) VALUES ($1, $2, $3, now(), NULLIF($4, '')::float8, NULLIF($4, '')::float8) ON CONFLICT DO NOTHING",
+                    Program.L([req.StationId, tx, ev.IdToken().IdToken(), wh]))
+            } else {
+                if (wh != "") {
+                    store.Exec("UPDATE transactions SET meter_last_wh = $3::float8 WHERE station = $1 AND tx_id = $2", Program.L([req.StationId, tx, wh]))
+                }
+                if (ev.EventType() == "Ended") {
+                    store.Exec("UPDATE transactions SET stopped_at = now() WHERE station = $1 AND tx_id = $2", Program.L([req.StationId, tx]))
+                }
+            }
+            return csms.DefaultResponse(req)
+        })
+
+        // ── HTTP API, in the same scheduler ──
+        let api = (conn: H1Conn) => {
+            let path: string = H1Conn.Path(conn)
+            if (H1Conn.Method(conn) == "GET" && path == "/stations") {
+                let arr = OcppJson.NewArray()
+                let ids: List<string> = csms.StationIds()
+                let n: int = ids.Count()
+                for i in 0..n {
+                    let st: Station = csms.Find(ids.Get(i))
+                    if (st != null) {
+                        let o = OcppJson.NewObject()
+                        OcppJson.PutStr(o, "id", st.Id)
+                        OcppJson.PutStr(o, "version", st.Version)
+                        OcppJson.PutStr(o, "state", st.State)
+                        OcppJson.PutStr(o, "remote", st.RemoteAddr)
+                        OcppJson.PutStr(o, "connectedAt", st.ConnectedAt)
+                        arr.AppendItem(o)
+                    }
+                }
+                H1Conn.Respond(conn, 200, "application/json", Json.Encode(arr))
+                return 0
+            }
+            if (H1Conn.Method(conn) == "GET" && path == "/transactions") {
+                let qdb: AmalgamePostgreSQL = PostgreSQL.Acquire(pool)
+                let rows: List<List<string>> = PostgreSQL.QueryAll(qdb, "SELECT station, tx_id, id_tag, started_at::text, COALESCE(stopped_at::text, ''), COALESCE(meter_last_wh - meter_start_wh, 0)::text FROM transactions ORDER BY started_at DESC LIMIT 50")
+                PostgreSQL.Release(pool, qdb)
+                let arr = OcppJson.NewArray()
+                let n: int = rows.Count()
+                for i in 0..n {
+                    let r: List<string> = rows.Get(i)
+                    let o = OcppJson.NewObject()
+                    OcppJson.PutStr(o, "station", r.Get(0))
+                    OcppJson.PutStr(o, "transaction", r.Get(1))
+                    OcppJson.PutStr(o, "idTag", r.Get(2))
+                    OcppJson.PutStr(o, "started", r.Get(3))
+                    OcppJson.PutStr(o, "stopped", r.Get(4))
+                    OcppJson.PutStr(o, "energyWh", r.Get(5))
+                    arr.AppendItem(o)
+                }
+                H1Conn.Respond(conn, 200, "application/json", Json.Encode(arr))
+                return 0
+            }
+            // POST /stations/<id>/<command>
+            let parts: List<string> = String_Split(path, "/")
+            if (H1Conn.Method(conn) == "POST" && parts.Count() == 4 && parts.Get(1) == "stations") {
+                let st: Station = csms.Find(parts.Get(2))
+                if (st == null) {
+                    H1Conn.Respond(conn, 404, "application/json", "{\"error\":\"station not connected\"}")
+                    return 0
+                }
+                let cmd: string = parts.Get(3)
+                var r: OcppResult = null
+                if (cmd == "reset") {
+                    if (st.Version == "1.6") { r = st.Reset("Soft") } else { r = st.Reset("OnIdle") }
+                }
+                if (cmd == "start") { r = st.RemoteStart(Program.Q(conn, "tag"), 1) }
+                if (cmd == "stop") { r = st.RemoteStop(Program.Q(conn, "tx")) }
+                if (cmd == "unlock") { r = st.UnlockConnector(1, 1) }
+                if (r == null) {
+                    H1Conn.Respond(conn, 404, "application/json", "{\"error\":\"unknown command\"}")
+                    return 0
+                }
+                H1Conn.Respond(conn, 200, "application/json", Program.ResultJson(r))
+                return 0
+            }
+            H1Conn.Respond(conn, 404, "application/json", "{\"error\":\"not found\"}")
+            return 0
+        }
+
+        if (csms.Spawn() < 0) {
+            Console.WriteLine("cannot listen on " + String_FromInt(ocppPort))
+            return
+        }
+        Http1.SpawnAsync(httpPort, null, api)
+        Console.WriteLine("CSMS: OCPP on " + String_FromInt(ocppPort) + ", HTTP API on " + String_FromInt(httpPort))
+        Async.SchedulerRun()
+    }
+}

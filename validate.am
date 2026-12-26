@@ -1,0 +1,249 @@
+// amalgame-ev-ocpp — payload validation against the OCPP JSON schemas.
+//
+// The schemas are reduced by tools/gen.py to the keywords below and
+// embedded in runtime/Amalgame_Ev_Ocpp_Schemas.h (one table per
+// version, parsed on first use):
+//
+//   t  o object, a array, s string, i integer, n number, b boolean,
+//      absent = any value          r  reference to a definition
+//   p  properties  q required  x  no other properties
+//   i  array items  mi / ma  minItems / maxItems
+//   ml / nl  max / min length (characters)  e  enum  f "dt" date-time
+//   mn / mx  minimum / maximum  mo  multipleOf
+//
+// Failures map to the OCPP error codes:
+//   wrong JSON type                         TypeConstraintViolation
+//   missing required field, array size      OccurrenceConstraintViolation
+//                                           (1.6: OccurenceConstraintViolation)
+//   enum, length, bounds, date-time format  PropertyConstraintViolation
+//   property the schema does not define     FormatViolation (1.6: FormationViolation)
+
+namespace Amalgame.Ev.Ocpp
+
+import Amalgame.Formats.Json
+
+public class OcppCheck {
+    public Ok:   bool
+    public Code: string    // OCPP error code when !Ok
+    public Text: string    // what failed, with the JSON path
+
+    public OcppCheck() {
+        this.Ok = true
+        this.Code = ""
+        this.Text = ""
+    }
+
+    public void Fail(string code, string text) {
+        if (!this.Ok) { return }
+        this.Ok = false
+        this.Code = code
+        this.Text = text
+    }
+}
+
+public class OcppValidator {
+    public OcppValidator() {}
+
+    // The parsed table of a version: {"v":..., "d":{defs}, "m":{messages}}.
+    public static JsonValue Table(string version) {
+        let key: int = Ocpp.SchemaKey(version)
+        var t: JsonValue = null
+        @c { t = amocpp_table_get(key); }
+        if (t != null) { return t }
+        var text: string = ""
+        @c { text = (code_string) amocpp_schema_text(key); }
+        let r: JsonResult = Json.Parse(text)
+        let v: JsonValue = r.Value
+        @c { amocpp_table_set(key, v); }
+        return v
+    }
+
+    // Does `version` define `action` (a CALL the peer may send)?
+    public static bool Knows(string version, string action) {
+        return OcppValidator.Table(version).Get("m").Has(action + "Request")
+    }
+
+    // All actions of a version, sorted.
+    public static List<string> Actions(string version) {
+        let out = new List<string>()
+        let keys: List<string> = OcppValidator.Table(version).Get("m").Keys()
+        let n: int = keys.Count()
+        for i in 0..n {
+            let k: string = keys.Get(i)
+            if (String_EndsWith(k, "Request")) {
+                out.Add(String_Substring(k, 0, String_Length(k) - 7))
+            }
+        }
+        return out
+    }
+
+    // Validate `payload` as `message` ("BootNotificationRequest",
+    // "BootNotificationResponse", ...).
+    public static OcppCheck Check(string version, string message, JsonValue payload) {
+        let r = new OcppCheck()
+        let table: JsonValue = OcppValidator.Table(version)
+        let m: JsonValue = table.Get("m")
+        if (!m.Has(message)) {
+            r.Fail(Ocpp.NotImplemented(), "unknown message " + message)
+            return r
+        }
+        if (payload == null) {
+            r.Fail(Ocpp.FormatViolation(version), "no payload")
+            return r
+        }
+        OcppValidator.Node(r, version, table.Get("d"), m.Get(message), payload, "")
+        return r
+    }
+
+    private static string Join(string path, string k) {
+        if (path == "") { return k }
+        return path + "." + k
+    }
+
+    private static string Show(string path) {
+        if (path == "") { return "payload" }
+        return path
+    }
+
+    private static void Node(OcppCheck r, string version, JsonValue defs, JsonValue schema0, JsonValue v, string path) {
+        if (!r.Ok) { return }
+        var schema: JsonValue = schema0
+        var hops: int = 0
+        while (schema.Has("r") && hops < 32) {
+            schema = defs.Get(schema.Get("r").AsString())
+            hops = hops + 1
+        }
+        let t: string = schema.Get("t").AsString()
+        if (t == "") { return }
+        if (t == "o") {
+            if (!v.IsObject()) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be an object")
+                return
+            }
+            let props: JsonValue = schema.Get("p")
+            let req: JsonValue = schema.Get("q")
+            let nq: int = req.Length()
+            for i in 0..nq {
+                let k: string = req.At(i).AsString()
+                if (!v.Has(k)) {
+                    r.Fail(Ocpp.OccurrenceViolation(version), OcppValidator.Join(path, k) + " is required")
+                    return
+                }
+            }
+            let strict: bool = schema.Get("x").AsInt() == 1
+            let keys: List<string> = v.Keys()
+            let vals: List<JsonValue> = v.Values()
+            let nk: int = keys.Count()
+            for j in 0..nk {
+                let k: string = keys.Get(j)
+                if (props.Has(k)) {
+                    OcppValidator.Node(r, version, defs, props.Get(k), vals.Get(j), OcppValidator.Join(path, k))
+                    if (!r.Ok) { return }
+                } else {
+                    if (strict) {
+                        r.Fail(Ocpp.FormatViolation(version), OcppValidator.Join(path, k) + " is not a property of " + OcppValidator.Show(path))
+                        return
+                    }
+                }
+            }
+            return
+        }
+        if (t == "a") {
+            if (!v.IsArray()) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be an array")
+                return
+            }
+            let n: int = v.Length()
+            if (schema.Has("mi") && n < schema.Get("mi").AsInt()) {
+                r.Fail(Ocpp.OccurrenceViolation(version), OcppValidator.Show(path) + " needs at least " + String_FromInt(schema.Get("mi").AsInt()) + " item(s)")
+                return
+            }
+            if (schema.Has("ma") && n > schema.Get("ma").AsInt()) {
+                r.Fail(Ocpp.OccurrenceViolation(version), OcppValidator.Show(path) + " allows at most " + String_FromInt(schema.Get("ma").AsInt()) + " item(s)")
+                return
+            }
+            if (schema.Has("i")) {
+                let items: JsonValue = schema.Get("i")
+                for i in 0..n {
+                    OcppValidator.Node(r, version, defs, items, v.At(i), OcppValidator.Show(path) + "[" + String_FromInt(i) + "]")
+                    if (!r.Ok) { return }
+                }
+            }
+            return
+        }
+        if (t == "s") {
+            if (!v.IsString()) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be a string")
+                return
+            }
+            let s: string = v.AsString()
+            if (schema.Has("ml") && Ocpp.Utf8Length(s) > schema.Get("ml").AsInt()) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is longer than " + String_FromInt(schema.Get("ml").AsInt()) + " characters")
+                return
+            }
+            if (schema.Has("nl") && Ocpp.Utf8Length(s) < schema.Get("nl").AsInt()) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is shorter than " + String_FromInt(schema.Get("nl").AsInt()) + " characters")
+                return
+            }
+            if (schema.Has("e")) {
+                let e: JsonValue = schema.Get("e")
+                let ne: int = e.Length()
+                var found: bool = false
+                for i in 0..ne {
+                    if (e.At(i).AsString() == s) { found = true }
+                }
+                if (!found) {
+                    r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + ": " + s + " is not an allowed value")
+                    return
+                }
+            }
+            if (schema.Get("f").AsString() == "dt" && !Ocpp.IsDateTime(s)) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is not an RFC 3339 date-time")
+                return
+            }
+            return
+        }
+        if (t == "i" || t == "n") {
+            if (!v.IsNumber()) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be a number")
+                return
+            }
+            let x: float = OcppJson.AsNum(v)
+            if (t == "i" && !v.IsInt() && !OcppValidator.IsIntegral(x)) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be an integer")
+                return
+            }
+            if (schema.Has("mn") && x < OcppJson.AsNum(schema.Get("mn"))) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is below the minimum")
+                return
+            }
+            if (schema.Has("mx") && x > OcppJson.AsNum(schema.Get("mx"))) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is above the maximum")
+                return
+            }
+            if (schema.Has("mo") && !OcppValidator.IsMultiple(x, OcppJson.AsNum(schema.Get("mo")))) {
+                r.Fail(Ocpp.PropertyViolation(version), OcppValidator.Show(path) + " is not a multiple of the step")
+                return
+            }
+            return
+        }
+        if (t == "b") {
+            if (!v.IsBool()) {
+                r.Fail(Ocpp.TypeViolation(version), OcppValidator.Show(path) + " must be a boolean")
+            }
+            return
+        }
+    }
+
+    private static bool IsIntegral(float x) {
+        var r: bool = false
+        @c { r = (x == nearbyint(x)) ? 1 : 0; }
+        return r
+    }
+
+    private static bool IsMultiple(float x, float m) {
+        var r: bool = false
+        @c { r = amocpp_is_multiple(x, m) ? 1 : 0; }
+        return r
+    }
+}
