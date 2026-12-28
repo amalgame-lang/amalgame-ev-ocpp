@@ -5,9 +5,9 @@
 # charging stations connect to), a station simulator, typed messages
 # generated from the official JSON schemas, payload validation.
 #
-# Installation (once published):
+# Installation:
 #
-#   amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.1.0
+#   amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.0
 
 [package]
 name              = "amalgame-ev-ocpp"
