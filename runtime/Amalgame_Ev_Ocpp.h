@@ -189,9 +189,15 @@ static inline const char* amocpp_schema_text(int64_t v) {
  * a throw in a package that does not include this header; stack
  * overflow (fiber stacks are 64 KiB, without a guard page); a fault
  * inside the allocator or OpenSSL (their state may be corrupt).
- * The jump onto the trampoline stack is a cross-stack longjmp: a build
- * with _FORTIFY_SOURCE turns longjmp into __longjmp_chk, which may
- * refuse it (amc builds without it). */
+ *
+ * _FORTIFY_SOURCE (on by default with gcc -O2 on Ubuntu, Fedora...):
+ * glibc then compiles every longjmp into __longjmp_chk, which aborts
+ * ("longjmp causes uninitialized stack frame") when the target frame
+ * is below the current stack pointer on another stack. A throw that
+ * lands on the trampoline, or on the guard of another stack, is such
+ * a jump. The throw is amc's _am_throw (_runtime.h), compiled in every
+ * unit before this header, so it cannot be redirected here at compile
+ * time; see amocpp_longjmp_chk below. */
 #include <signal.h>
 #include <setjmp.h>
 #include "Amalgame_Async.h"
@@ -229,6 +235,44 @@ __attribute__((constructor)) static void amocpp_register_tu(void) {
     for (int i = 0; i < amocpp_tu_n; i++) if (amocpp_tu_ex[i] == &_am_ex) return;
     if (amocpp_tu_n < AMOCPP_MAX_TU) amocpp_tu_ex[amocpp_tu_n++] = &_am_ex;
 }
+
+/* _FORTIFY_SOURCE (glibc): the program links its own __longjmp_chk.
+ * Every fortified longjmp / siglongjmp of the program, whatever unit
+ * and whatever the include order, calls it: a definition in a regular
+ * object wins over the one in libc.so at link time. A jump to the catch
+ * target of a registered unit while a guard is active is one this
+ * header arranged (to the trampoline or to a guard, possibly on another
+ * stack): it goes through the unchecked longjmp. Any other jump is
+ * passed to glibc's __longjmp_chk (found with dlsym(RTLD_NEXT)), so it
+ * keeps its check. Without _FORTIFY_SOURCE nothing calls it.
+ * Define AMOCPP_NO_LONGJMP_CHK to leave it out. */
+#if defined(__GLIBC__) && !defined(AMOCPP_NO_LONGJMP_CHK)
+#include <dlfcn.h>
+typedef void (*amocpp_longjmp_fn)(struct __jmp_buf_tag*, int);
+__attribute__((weak)) amocpp_longjmp_fn amocpp_glibc_longjmp_chk;
+/* glibc's plain longjmp, named by its symbol: a fortified build
+ * renames the C name `longjmp` to __longjmp_chk, not this one. */
+extern void amocpp_unchecked_longjmp(struct __jmp_buf_tag* env, int val)
+    __asm__("longjmp") __attribute__((noreturn));
+
+__attribute__((constructor)) static void amocpp_longjmp_chk_init(void) {
+    /* (void*) -1 is RTLD_NEXT (a GNU extension: <dlfcn.h> only names
+     * it with _GNU_SOURCE defined before the first include). Resolved
+     * here, not in the jump: dlsym is not async-signal-safe. */
+    if (!amocpp_glibc_longjmp_chk)
+        amocpp_glibc_longjmp_chk = (amocpp_longjmp_fn) dlsym((void*) -1L, "__longjmp_chk");
+}
+
+__attribute__((weak, noreturn)) void amocpp_longjmp_chk(struct __jmp_buf_tag* env, int val)
+    __asm__("__longjmp_chk");
+__attribute__((weak, noreturn)) void amocpp_longjmp_chk(struct __jmp_buf_tag* env, int val) {
+    if (amocpp_active)
+        for (int i = 0; i < amocpp_tu_n; i++)
+            if (env == amocpp_tu_ex[i]->env) amocpp_unchecked_longjmp(env, val);
+    if (amocpp_glibc_longjmp_chk) amocpp_glibc_longjmp_chk(env, val);
+    amocpp_unchecked_longjmp(env, val);
+}
+#endif
 
 static inline int64_t amocpp_fiber_id(void) {
     return _amasync_sched.current ? (int64_t) _amasync_sched.current->id : 0;

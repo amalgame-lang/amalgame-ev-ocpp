@@ -21,12 +21,15 @@ jobs:
           git diff --exit-code
 
   test:
-    name: Test against amc ${{ matrix.amc-tag }}
+    name: Test against amc ${{ matrix.amc-tag }}${{ matrix.fortify != '' && format(' (_FORTIFY_SOURCE={0})', matrix.fortify) || '' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        amc-tag: [v0.9.5]
+        amc-tag: [v0.9.5, v0.9.6]
+        # '' = the runner's gcc defaults (Ubuntu: fortify on at -O2);
+        # 0 / 3 force it off / on, so both are covered on any distro.
+        fortify: ['', '0', '3']
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +63,21 @@ jobs:
           mkdir -p $RUNNER_TEMP/amc-install
           tar -xzf amc.tar.gz -C $RUNNER_TEMP/amc-install --strip-components=1
           echo "AMC=$RUNNER_TEMP/amc-install/bin/amc" >> $GITHUB_ENV
+
+      # amc runs `gcc` from PATH: a wrapper appends the flag, so every
+      # unit (program, packages) is built with it.
+      - name: Force _FORTIFY_SOURCE=${{ matrix.fortify }}
+        if: matrix.fortify != ''
+        run: |
+          set -e
+          mkdir -p $RUNNER_TEMP/ccwrap
+          printf '#!/bin/sh\nexec /usr/bin/gcc "$@" -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=%s\n' "${{ matrix.fortify }}" > $RUNNER_TEMP/ccwrap/gcc
+          chmod +x $RUNNER_TEMP/ccwrap/gcc
+          echo "$RUNNER_TEMP/ccwrap" >> $GITHUB_PATH
+          cat $RUNNER_TEMP/ccwrap/gcc
+
+      - name: Show the effective _FORTIFY_SOURCE
+        run: echo | gcc -O2 -dM -E - | grep _FORTIFY_SOURCE || echo "_FORTIFY_SOURCE not defined"
 
       - name: Run tests
         run: ./tests/run_tests.sh "$AMC"

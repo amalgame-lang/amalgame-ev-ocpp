@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.1 (unreleased)
+
+Fix: failure containment with `_FORTIFY_SOURCE`.
+
+- With `_FORTIFY_SOURCE` (on by default with `gcc -O2` on Ubuntu, Fedora
+  and others) glibc compiles every `longjmp` into `__longjmp_chk`, which
+  aborts when the target is on another stack. A throw in a guarded handler
+  lands on the trampoline stack, so the CSMS aborted with
+  `*** longjmp causes uninitialized stack frame ***` on the first failing
+  handler. The header now gives the program its own `__longjmp_chk`: a jump
+  to a catch target this package arranged (while a guard is active) goes
+  through the unchecked `longjmp`; every other jump is passed to glibc's
+  `__longjmp_chk` and keeps its check. Works whatever the include order
+  and with amc 0.9.5 and 0.9.6; define `AMOCPP_NO_LONGJMP_CHK` to leave it
+  out.
+- CI: the suite also runs built with `-D_FORTIFY_SOURCE=3`.
+
 ## v0.2.0 (unreleased)
 
 Robustness.

@@ -1,4 +1,4 @@
-# Robustness (v0.2.0)
+# Robustness (v0.2.1)
 
 What the CSMS does when code fails or a station misbehaves, what it cannot
 contain, and how it was measured.
@@ -42,9 +42,31 @@ another one fails is not affected (tested with two stations).
   recursion corrupts memory instead of faulting.
 - Faults inside the allocator (libgc), OpenSSL or libc while they hold a
   lock: the process may deadlock or abort.
-- Builds with `_FORTIFY_SOURCE` that check `longjmp` targets, and non-Linux
-  platforms (no trampoline): failures in handlers are not contained there.
+- Non-Linux platforms (no trampoline): a guard catches a throw only while
+  no other guarded fiber parks in between.
+- A program linked statically against glibc (`-static`) with
+  `_FORTIFY_SOURCE`: containment works, but `dlsym` finds no glibc
+  `__longjmp_chk` there, so the program's other `longjmp`s lose their check.
 - `abort()`, `exit()`, an out-of-memory kill: the process ends.
+
+### `_FORTIFY_SOURCE`
+
+`gcc -O2` defines `_FORTIFY_SOURCE` by default on Ubuntu, Fedora and
+others (not on Debian). glibc then compiles every `longjmp` into
+`__longjmp_chk`, which aborts with `longjmp causes uninitialized stack
+frame` when the target frame is below the stack pointer on another stack:
+exactly the jump from a throwing fiber to the trampoline. The throw is
+amc's own `_am_throw`, compiled before this package's header in every
+unit, so the header cannot rename it. Instead it defines `__longjmp_chk`
+in the program (a definition in the program wins over libc's at link
+time, whatever the include order): a jump to a catch target the header
+arranged, while a guard is active, uses glibc's unchecked `longjmp`; any
+other jump goes to glibc's `__longjmp_chk` and keeps its check. Fiber
+switches (amalgame-async, `swapcontext`) and the fault path
+(`__builtin_longjmp` from the signal handler) were never checked. CI runs
+the suite with `-D_FORTIFY_SOURCE=3` as well as without. To leave this
+out, define `AMOCPP_NO_LONGJMP_CHK` (containment then needs a build
+without `_FORTIFY_SOURCE`).
 
 ## Misbehaving stations
 
