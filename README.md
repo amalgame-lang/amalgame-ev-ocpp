@@ -245,6 +245,10 @@ reconnections) had no error and a flat memory profile (RSS 466 → 471 MB
 over the last 80 %). Details, conditions and the robustness numbers:
 [docs/robustness.md](docs/robustness.md).
 
+Running a CSMS in production (systemd, TLS and security profiles,
+reverse proxy, PostgreSQL, logs, sizing, OCPI, upgrades):
+[docs/deployment.md](docs/deployment.md).
+
 ## Robustness (v0.2.0)
 
 - A handler, hook, task or callback that throws or faults (null object,
