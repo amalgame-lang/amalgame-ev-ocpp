@@ -32,6 +32,14 @@ dynamically linked; on the target machine (Debian names) it needs
 (check with `ldd ./csms`). The CSMS needs Linux at run time (fibers on
 epoll); `Serve()` / `Spawn()` fail elsewhere.
 
+On a build machine that runs several builds at once (CI, several
+checkouts), give each build its own temporary directory
+(`TMPDIR=$(mktemp -d) amc build ...`): amc writes intermediate package
+objects to `$TMPDIR/amc-pkg-<amc version>-<name>.o`, a name shared by
+every build with the same amc, and two concurrent builds of different
+revisions of a package can then link each other's objects (observed as
+crashes at run time).
+
 ## 2. Running it as a systemd service
 
 ```ini
@@ -371,6 +379,14 @@ an OCPP CSMS that is also an OCPI CPO. What matters for a deployment:
   (`PushesFailed`, `LastPushError`) and logged, not retried; the outbox
   is not persisted, so pushes still queued at shutdown are lost.
   Partners can always pull the lists to catch up.
+- **Capacity.** Measured with amalgame-ev-ocpi's load test
+  ([docs/load.md](https://github.com/amalgame-lang/amalgame-ev-ocpi/blob/main/docs/load.md),
+  a shared laptop, in-memory store): one CPO process served 78 requests/s
+  (Locations / Sessions / CDRs pages of 100, Token PUTs) to one eMSP, and
+  about 30/s in all when 10 or 50 eMSPs pulled at once, the garbage
+  collector being the limit; a 15-minute run delivered 107 EVSE status
+  pushes/s with no failure and flat memory. Ask partners to stagger their
+  full syncs.
 - **Commands.** The `timeout` returned to the eMSP is
   `CommandTimeoutSec` (30 s by default); it is only announced: a command
   the application never completes stays pending.
