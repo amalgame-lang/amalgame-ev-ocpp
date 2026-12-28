@@ -34,7 +34,7 @@ station of a network connects to, or simulate stations to test one.
 ## Install
 
 ```bash
-amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.0
+amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.1
 ```
 
 Requires amc 0.9.5+, amalgame-net-http 0.35.0+ (WebSocket sessions),
