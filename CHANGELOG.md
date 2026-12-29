@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.2.2 (unreleased)
+
+Fix: SIGTERM did not stop a process that runs the CSMS next to another
+net-http server. Requires amalgame-net-http 0.36.0.
+
+- net-http's stop flag was private to each package's code. In a process
+  with the CSMS and an HTTP server started from the program or another
+  package (the HTTP API of `examples/csms`, a Mosaic / net-http server),
+  whichever handler was installed last won: either the CSMS never heard
+  the signal, or the HTTP server did not stop when the CSMS did. The
+  process kept running, and listening on the OCPP port; with
+  `SO_REUSEPORT` a new instance on that port then shared the stations
+  with the old one. net-http 0.36.0 keeps one flag and one handler for
+  the whole process.
+- `Csms.Spawn` no longer replaces the signal handler: it calls
+  `Http1.DeferSignalStop(true)`. A SIGTERM / SIGINT runs the graceful
+  shutdown (503 for new connections, Close 1001), whose end
+  (`Http1.RequestShutdown()`) stops every net-http server of the process,
+  whatever the order they were started in. A second signal stops at once.
+- A stop requested elsewhere in the process (`Http1.RequestShutdown()`)
+  now also runs `Shutdown()`: `WatchSignals` used to return without it.
+- `Ocpp.InstallTermHandler` / `TermRequested` / `TermClear` are kept for
+  code that uses them; `TermRequested` still starts the shutdown.
+- Test: `tests/combined_server.am` + `tests/combined_test.py` (CSMS and
+  `Http1.SpawnAsync` in one process, both start orders): SIGTERM, the
+  station gets Close 1001, the process exits within 5 s, both ports are
+  closed.
+- docs/deployment.md: other servers in the process, second SIGTERM,
+  `Http1.SetReusePort(false)` for a process alone on its port.
+
 ## v0.2.1 (unreleased)
 
 Fix: failure containment with `_FORTIFY_SOURCE`.

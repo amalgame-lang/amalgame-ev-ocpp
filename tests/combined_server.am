@@ -1,0 +1,41 @@
+// A CSMS and an HTTP server in one process, driven by
+// tests/combined_test.py (see tests/run_tests.sh).
+//
+//   combined_server <ocpp port> <http port> <http-first | csms-first>
+//
+// The HTTP server (Http1.SpawnAsync) runs from this program's code, the
+// CSMS from the package's: each has its own copy of net-http's C code.
+// SIGTERM must stop both, whatever the order they were started in,
+// with the CSMS's graceful shutdown (Close 1001 to the stations).
+
+namespace App
+
+import Amalgame.Net.Http
+import Amalgame.Async
+import Amalgame.Ev.Ocpp
+
+public class Program {
+    public static void Main(string[] args) {
+        let ocppPort: int = String_ToInt(Args_Get(1))
+        let httpPort: int = String_ToInt(Args_Get(2))
+        let order: string = Args_Get(3)
+        let csms: Csms = Csms.New(ocppPort).WithSecurityProfile(0).WithShutdownGraceMs(2000)
+        let api = (conn: H1Conn) => {
+            H1Conn.Respond(conn, 200, "text/plain", "stations=" + String_FromInt(csms.Count()))
+            return 0
+        }
+        if (order == "http-first") {
+            Http1.SpawnAsync(httpPort, null, api)
+        }
+        if (csms.Spawn() < 0) {
+            Console.WriteLine("cannot listen on " + String_FromInt(ocppPort))
+            return
+        }
+        if (order != "http-first") {
+            Http1.SpawnAsync(httpPort, null, api)
+        }
+        Console.WriteLine("combined: OCPP on " + String_FromInt(ocppPort) + ", HTTP on " + String_FromInt(httpPort) + " (" + order + ")")
+        Async.SchedulerRun()
+        Console.WriteLine("combined stopped")
+    }
+}

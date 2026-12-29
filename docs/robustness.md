@@ -86,7 +86,10 @@ SIGTERM / SIGINT (or `Shutdown(graceMs)`): new connections get HTTP 503,
 every station gets Close 1001 "server shutting down" once it has no call in
 progress (an incoming CALL is answered first, an outgoing command completes
 first), then after the grace period (default 10 s, `WithShutdownGraceMs`)
-the rest is closed and `Serve()` returns 0.
+the rest is closed and `Serve()` returns 0. The other net-http servers of
+the process (an HTTP API, Mosaic) stop with it (v0.2.2); a second signal
+stops at once. A stop requested elsewhere in the process
+(`Http1.RequestShutdown()`) also runs this shutdown.
 
 ## Threads and cores
 

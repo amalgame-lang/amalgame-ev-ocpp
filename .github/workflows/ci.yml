@@ -39,14 +39,14 @@ jobs:
           sudo apt-get install -y libgc-dev libssl-dev libnghttp2-dev libpq-dev openssl python3
 
       # Dependencies at sibling paths, pinned to the versions in amalgame.toml.
-      # net-http v0.35.0 and net-websocket v0.2.0 bring the WebSocket session
+      # net-http v0.36.0 and net-websocket v0.2.0 bring the WebSocket session
       # server and the client features this package needs.
       - name: Checkout dependencies
         run: |
           set -e
           cd ..
           clone() { git clone -q --depth 1 --branch "$2" "https://github.com/amalgame-lang/$1.git" "$1"; }
-          clone amalgame-net-http           v0.35.0
+          clone amalgame-net-http           v0.36.0
           clone amalgame-net-websocket      v0.2.0
           clone amalgame-async              v0.4.1
           clone amalgame-tls                v0.3.7

@@ -463,10 +463,12 @@ static inline void amocpp_install_fault_guard(void) {
 
 static inline int64_t amocpp_faults(void) { return (int64_t) amocpp_fault_count; }
 
-/* SIGTERM / SIGINT: Csms replaces the handler that net-http installs
- * (which stops the accept loop and cancels every connection at once)
- * with one that only raises a flag; a Csms fiber sees it and runs the
- * graceful shutdown. */
+/* SIGTERM / SIGINT: a handler that only raises a flag (Ocpp.TermRequested).
+ * Up to v0.2.1 Csms installed it in place of net-http's, which stops the
+ * accept loop and cancels every connection at once; since v0.2.2 Csms uses
+ * Http1.DeferSignalStop instead (net-http >= 0.36.0), which keeps a single
+ * handler for every net-http server of the process. Kept for code that
+ * calls Ocpp.InstallTermHandler itself. */
 __attribute__((weak)) volatile sig_atomic_t amocpp_term_flag;
 #ifndef _WIN32
 static void amocpp_on_term(int sig) { (void) sig; amocpp_term_flag = 1; }

@@ -34,10 +34,11 @@ station of a network connects to, or simulate stations to test one.
 ## Install
 
 ```bash
-amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.1
+amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.2
 ```
 
-Requires amc 0.9.5+, amalgame-net-http 0.35.0+ (WebSocket sessions),
+Requires amc 0.9.5+, amalgame-net-http 0.36.0+ (WebSocket sessions, one
+stop flag per process),
 amalgame-net-websocket 0.2.0+ (simulator), amalgame-async 0.4.1+, and
 OpenSSL. The CSMS needs Linux (fibers on epoll); the simulator and the
 message classes work wherever the dependencies do.
@@ -261,7 +262,8 @@ reverse proxy, PostgreSQL, logs, sizing, OCPI, upgrades):
 - `Every(intervalMs, f)` runs guarded periodic tasks on the scheduler.
 - Graceful shutdown on SIGTERM / SIGINT or `Shutdown(graceMs)`: 503 for new
   connections, Close 1001 once each station has no call in progress, then
-  `Serve()` returns 0.
+  `Serve()` returns 0. The other net-http servers of the process (an HTTP
+  API, Mosaic) stop with it, whatever the order they were started in.
 - One thread of fibers (see docs/robustness.md for why, and how to scale
   out). What cannot be contained (a `try` of your own across a fiber park,
   stack overflow, faults in libgc / OpenSSL...) is listed there too.

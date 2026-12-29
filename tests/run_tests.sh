@@ -7,7 +7,7 @@
 # serves on fibers). Dependencies come from sibling checkouts
 # (../amalgame-net-http, ../amalgame-net-websocket, ../amalgame-async,
 # ../amalgame-tls, ../amalgame-crypto) or from ~/.amalgame/packages.
-# Ports: OCPP_TEST_PORT (default 18310) and the two next ones.
+# Ports: OCPP_TEST_PORT (default 18310) and the five next ones.
 set -u
 
 if [ $# -ge 1 ]; then AMC="$1"
@@ -141,6 +141,17 @@ if command -v python3 >/dev/null 2>&1; then
     fi
 else
     echo -e "  ${RED}FAIL${NC} python3 not found (needed by tests/robustness.py)"; FAIL=$((FAIL + 1)); kill "$RPID"
+fi
+
+echo; echo "── CSMS + HTTP server in one process: SIGTERM stops both ──"
+P5=$((P1 + 4)); P6=$((P1 + 5))
+build combined_server
+if command -v python3 >/dev/null 2>&1; then
+    OUT="$(timeout 120 python3 -I "$SCRIPT_DIR/combined_test.py" "$PROJ/combined_server" "$P5" "$P6" 2>&1)"
+    tally "$OUT"
+    echo "$OUT" | grep -E '^combined_test:' || { echo -e "${RED}FAIL${NC} combined_test.py did not finish"; echo "$OUT" | tail -5; FAIL=$((FAIL + 1)); }
+else
+    echo -e "  ${RED}FAIL${NC} python3 not found (needed by tests/combined_test.py)"; FAIL=$((FAIL + 1))
 fi
 
 echo; echo "── examples build ──"
