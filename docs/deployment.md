@@ -93,7 +93,15 @@ Notes, checked against the code:
   `ShutdownGraceMs` is over (`WithShutdownGraceMs`, default 10 000 ms),
   then the accept loop stops and `Serve()` returns 0 (tested in
   `tests/robustness.py`). Set `TimeoutStopSec` above the grace period. A
-  second SIGTERM does nothing more; systemd's SIGKILL is the backstop.
+  second SIGTERM stops at once, without waiting for the grace period;
+  systemd's SIGKILL is the backstop.
+- **Other servers in the process** (the HTTP API of `examples/csms`, a
+  Mosaic / net-http server) stop at the end of the CSMS's graceful
+  shutdown, whatever the order they were started in (since v0.2.2 with
+  amalgame-net-http 0.36.0: one stop flag and one signal handler for the
+  whole process). Up to v0.2.1 such a process could keep running, and
+  listening on the OCPP port, after SIGTERM: systemd then killed it after
+  `TimeoutStopSec`.
 - **Restart=always** rather than `on-failure`: `examples/csms` prints
   "cannot open the database" or "cannot listen on" and returns from
   `Main`, which exits with status 0. systemd does not restart a service
@@ -109,7 +117,12 @@ Notes, checked against the code:
   port does not fail, the kernel spreads new connections over both, and a
   command for a station connected to the other process cannot reach it.
   Do not start two instances on one port (check that your deployment tool
-  stops the old one first).
+  stops the old one first). A process that is the only server on its port
+  can call `Http1.SetReusePort(false)` (amalgame-net-http 0.36.0+) before
+  `Serve()` / `Spawn()`: a second instance then fails with "cannot listen
+  on" instead of sharing the stations. It applies to every listener the
+  process opens afterwards: leave it out if the same process uses Mosaic
+  `ServeAsyncWorkers`.
 - Restarting the process drops every connection: stations reconnect (with
   their own back-off) and boot again. State that lives only in memory
   (`Station` objects, calls in flight, `Attributes`) is lost; keep what

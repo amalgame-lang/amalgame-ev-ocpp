@@ -7,19 +7,19 @@
 #
 # Installation:
 #
-#   amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.1
+#   amc package add github.com/amalgame-lang/amalgame-ev-ocpp@v0.2.2
 
 [package]
 name              = "amalgame-ev-ocpp"
-version           = "0.2.1"
+version           = "0.2.2"
 license           = "Apache-2.0"
-description       = "v0.2.1: failure containment also works in builds with _FORTIFY_SOURCE (the default of gcc -O2 on Ubuntu), where the CSMS aborted (longjmp causes uninitialized stack frame). v0.2.0: robustness — a throw or a fault (null object, division by zero) in a handler, hook, task or callback is contained (InternalError, logged, counted) instead of ending the process; per-station message size, rate limit with backpressure, ping / pong and handshake / write timeouts; Every() tasks, CallAsync; graceful shutdown on SIGTERM. v0.1.0: OCPP-J 1.6, 2.0.1 and 2.1 — CSMS server on WebSocket sessions (one fiber per station, subprotocol negotiation, security profiles 1/2/3), RPC framing with correlation, timeouts and per-version error codes, typed messages and validation generated from the OCA JSON schemas, station simulator."
+description       = "v0.2.2: SIGTERM stops a process that runs the CSMS next to another net-http server (an HTTP API, Mosaic), whatever the start order — the CSMS defers the signal (Http1.DeferSignalStop, net-http 0.36.0 shares one stop flag and one handler across packages), runs its graceful shutdown (503, Close 1001) and then stops every server; a stop requested elsewhere (Http1.RequestShutdown) also runs the graceful shutdown instead of leaving the stations connected; a second signal stops at once. v0.2.1: failure containment also works in builds with _FORTIFY_SOURCE (the default of gcc -O2 on Ubuntu), where the CSMS aborted (longjmp causes uninitialized stack frame). v0.2.0: robustness — a throw or a fault (null object, division by zero) in a handler, hook, task or callback is contained (InternalError, logged, counted) instead of ending the process; per-station message size, rate limit with backpressure, ping / pong and handshake / write timeouts; Every() tasks, CallAsync; graceful shutdown on SIGTERM. v0.1.0: OCPP-J 1.6, 2.0.1 and 2.1 — CSMS server on WebSocket sessions (one fiber per station, subprotocol negotiation, security profiles 1/2/3), RPC framing with correlation, timeouts and per-version error codes, typed messages and validation generated from the OCA JSON schemas, station simulator."
 authors           = ["Bastien Mouget"]
 required-amalgame = ">=0.9.5"
 schema-version    = 1
 
 [dependencies]
-amalgame-net-http      = ">=0.35.0"
+amalgame-net-http      = ">=0.36.0"
 amalgame-net-websocket = ">=0.2.0"
 amalgame-async         = ">=0.4.1"
 

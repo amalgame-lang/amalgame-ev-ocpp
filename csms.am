@@ -333,7 +333,8 @@ public class Csms {
 
     // Start serving inside the current scheduler (with other fibers,
     // an HTTP API from Http1.SpawnAsync ...), then run Async.SchedulerRun().
-    // From here on SIGTERM / SIGINT start a graceful Shutdown.
+    // From here on SIGTERM / SIGINT start a graceful Shutdown, which then
+    // stops every net-http server of the process.
     public int Spawn() {
         let me = this
         let handler = (s: AmalgameWsSession) => {
@@ -343,7 +344,12 @@ public class Csms {
         Ocpp.InstallFaultGuard()
         let r: int = WsSessions.SpawnAsync(this.Options(), handler)
         if (r < 0) { return r }
-        Ocpp.InstallTermHandler()
+        // v0.2.2: a signal only sets Http1.SignalReceived() (one flag for
+        // the whole process, net-http >= 0.36.0): WatchSignals runs the
+        // graceful shutdown, whose end (Http1.RequestShutdown) stops the
+        // other net-http servers of the process too (an HTTP API, Mosaic),
+        // whatever the order they were started in.
+        Http1.DeferSignalStop(true)
         let watch = (x: int) => {
             me.WatchSignals()
             return 0
@@ -352,10 +358,20 @@ public class Csms {
         return 0
     }
 
+    // Until Shutdown: a SIGTERM / SIGINT, or a stop of net-http
+    // requested elsewhere in the process (Http1.RequestShutdown()),
+    // starts the graceful shutdown. Before v0.2.2 a stop requested
+    // elsewhere ended this loop without Shutdown(): the stations stayed
+    // connected and Serve() never returned.
     public void WatchSignals() {
-        while (!this.Stopping && !Http1.IsStopping()) {
-            if (Ocpp.TermRequested()) {
+        while (!this.Stopping) {
+            if (Http1.SignalReceived() || Ocpp.TermRequested()) {
                 this.Log("SIGTERM / SIGINT: shutting down")
+                this.Shutdown(this.ShutdownGraceMs)
+                return
+            }
+            if (Http1.IsStopping()) {
+                this.Log("server stopping: shutting down")
                 this.Shutdown(this.ShutdownGraceMs)
                 return
             }
