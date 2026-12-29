@@ -46,9 +46,7 @@ jobs:
           set -e
           cd ..
           clone() { git clone -q --depth 1 --branch "$2" "https://github.com/amalgame-lang/$1.git" "$1"; }
-          # net-http 0.36.0 (one stop flag per process) is not tagged yet: its
-          # branch until then; switch to the v0.36.0 tag once it is released.
-          clone amalgame-net-http           fix/shared-stop-flag
+          clone amalgame-net-http           v0.36.0
           clone amalgame-net-websocket      v0.2.0
           clone amalgame-async              v0.4.1
           clone amalgame-tls                v0.3.7
